@@ -271,9 +271,13 @@ python3 -m venv .venv
 .venv/bin/python -m pytest tools/tests
 ```
 
-**使用步驟**（先關掉 VS Code 的 monitor，同一個序列埠一次只能給一個程式用）：
+**使用步驟**：
 
-1. 水杯用 USB 線接電腦 → 選「★ 水杯（ESP32）」那個序列埠 → **連線**。板子可能會重開機，約 5 秒後連上，上方會顯示韌體版本和目前的校正值，「即時讀值」開始跳動。
+1. 連線，兩種方式擇一：
+   - **USB 線**：先關掉 VS Code 的 monitor（同一個序列埠一次只能給一個程式用）→ 選「★ 水杯（ESP32）」那個序列埠 → **連線**。板子可能會重開機，約 5 秒後連上。
+   - **藍牙**（水杯韌體 0.8.0 起，不用接線）：「連線方式」選**藍牙** → 自動掃描（或按「掃描水杯」）→ 選水杯 → **連線**，約 3 秒。**手機 App 要先斷開**（水杯一次只能被一個裝置連著）。
+
+   連上後上方會顯示韌體版本和目前的校正值，「即時讀值」開始跳動。
 2. 杯子**擦乾、壓到保護套底部**、直立放好、手離開 → **量空杯**（5 秒）。
 3. 倒水到**水面和主條銅箔頂端切齊** → **量滿杯**（5 秒）。
 4. 下面會自動填入要寫入的空杯／滿杯值並檢查，有問題會顯示 ⚠ → **寫入水杯**。馬上生效，看「即時讀值」驗證：滿杯約 100%，倒掉擦乾後約 0%。
@@ -283,7 +287,9 @@ python3 -m venv .venv
 
 工具的「燒錄韌體」可以燒 GitHub 最新 Release、Actions 下載的 zip、或本機的 `build/`。燒錄方式選 **USB 線**時用 `flash_args` 分開燒；選 **藍牙**（水杯 0.7.0 起）時只傳程式本體 `smart_cup_test.bin`（見[第 3 節](#用藍牙更新韌體070-起)）。兩種都**會保留 flash 裡的校正值和未確認的喝水事件**。
 
-工具和水杯之間的序列埠指令（也可以在 `idf.py monitor` 裡直接打）見 [main/tool_cmd.h](main/tool_cmd.h)：`PING`、`CAL?`、`CAL SET <空杯> <滿杯>`、`CAL RESET`、`MEASURE <毫秒>`、`LIVE 1`、`HELP`。
+工具和水杯之間的指令（USB 可以在 `idf.py monitor` 裡直接打）見 [main/tool_cmd.h](main/tool_cmd.h)：`PING`、`CAL?`、`CAL SET <空杯> <滿杯>`、`CAL RESET`、`MEASURE <毫秒>`、`LIVE 1`、`HELP`。藍牙（0.8.0 起）是 Service `3c8b0020-…`、特徵值 `0021`：Write 一行指令（≤ 63 bytes），Notify 一行 `@` 回覆，指令和回覆跟 USB 完全一樣（同一個 task 處理）。
+
+**安全性**：和藍牙更新一樣，附近任何人用這個工具都能連上水杯改校正值，還沒有配對或密碼保護。
 
 ### 手動校正步驟（不用工具）
 
@@ -640,7 +646,7 @@ BLE 的連線間隔在 [main/ble_gatt_svr.c](main/ble_gatt_svr.c) 的 `k_conn_fa
 main/main.c          接線測試、即時量測迴圈、序列埠顯示、休眠（淺眠／深度睡眠）、MPR121／IMU／電池讀取
 main/cup_state.c/.h  水位換算與保持、姿態（俯仰／翻滾／傾斜、分類、移動判斷）、喝水／加水事件偵測、電量 %（純計算）
 main/drink_log.c/.h  喝水事件存 flash（NVS 環形佇列）、ACK、對時換算、補傳
-main/tool_cmd.c/.h   校正工具的 USB 序列埠指令；水位校正值存 NVS（0.5.0 起）
+main/tool_cmd.c/.h   校正工具的指令（USB 序列埠 0.5.0 起、藍牙 0.8.0 起）；水位校正值存 NVS
 main/ble_ota.c/.h    藍牙更新韌體（0.7.0 起）：OTA Service、寫 flash 的 task、試用確認
 main/ota_proto.c/.h  藍牙更新的封包格式（純計算，有 host 單元測試）
 partitions.csv       分割表（0.7.0 起）：nvs、phy_init、otadata、ota_0、ota_1

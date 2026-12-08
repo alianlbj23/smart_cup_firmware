@@ -36,6 +36,8 @@
  *
  * 藍牙更新韌體（0.7.0 起）：另一個 Service 3c8b0010-…（Control 0011、Data 0012），格式見 ota_proto.h，
  * 電腦端 tools/ble_ota.py。和 App 的資料協定無關，App 不用改。
+ * 藍牙校正（0.8.0 起）：Service 3c8b0020-…，特徵值 0021（Write 一行指令、Notify 一行 @ 回覆），
+ * 指令和 USB 序列埠一樣（tool_cmd.h），電腦端是校正工具。App 不用改。
  *
  * 改協定時 App（smart_cup_app）的 lib/services/cup_protocol.dart 要同步改。
  *
@@ -48,8 +50,8 @@
 #include "esp_err.h"
 
 #define CUP_FW_MAJOR 0
-#define CUP_FW_MINOR 7
-#define CUP_FW_PATCH 1
+#define CUP_FW_MINOR 8
+#define CUP_FW_PATCH 0
 
 // App 訂閱 Data Notify 後等多久才補送目前狀態與未確認的事件（太早送，App 可能還沒準備好接收而漏掉）
 #define SUBSCRIBE_RESEND_MS 1500
@@ -93,6 +95,9 @@ void ble_cup_set_low_power(bool on);
 
 // 藍牙更新韌體中（ble_ota.c 呼叫）：連線間隔改成 15～30 ms，結束後恢復（休眠中就用休眠的參數）
 void ble_cup_set_ota_mode(bool on);
+
+// 藍牙校正（0.8.0 起）：把 tool_cmd 的一行 @ 回覆用 Notify 送給連著的校正工具（沒訂閱就不送）
+bool ble_cup_tool_notify(const char *line);
 
 // 最後一次量到的電量 %（0xFF = 未知）
 uint8_t ble_cup_battery(void);

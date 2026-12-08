@@ -8,6 +8,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
 #include "esp_err.h"
 #include "esp_timer.h"
 #include "nvs.h"
@@ -26,6 +27,7 @@
 #define TOOL_FRESH_WAIT_MS      3000    // MEASURE 開始前最多等多久拿到新資料（休眠中要先醒來）
 #define TOOL_APPLY_WAIT_MS      2000    // 新校正值最多等多久讓主迴圈套用
 #define TOOL_LINE_MAX           64
+#define TOOL_BLE_QUEUE_LEN      4       // 藍牙收到、還沒處理的指令（一次一個指令，校正工具等回覆才送下一個）
 #define TOOL_TASK_STACK         4096
 
 #define NVS_NS                  "cupcal"
@@ -45,7 +47,11 @@ static uint32_t s_applied_seq;          // 主迴圈每套用一次加 1
 
 static volatile uint32_t s_last_cmd_ms;   // 32 bits：RISC-V 上一次讀寫完成，兩個 task 不會讀到一半
 static volatile bool s_had_cmd;
-static volatile bool s_live;
+static volatile bool s_live_usb;        // LIVE 1 是從 USB 下的：@LIVE 印到序列埠
+static volatile bool s_live_ble;        // LIVE 1 是從藍牙下的：@LIVE 也用藍牙送（藍牙斷線就停）
+static bool s_reply_ble;                // 正在處理藍牙來的指令：回覆也用藍牙送（只在 tool task 裡用）
+static bool s_usb_ok;                   // USB 序列埠驅動裝好了
+static QueueHandle_t s_ble_q;           // 藍牙（NimBLE host task）→ tool task 的指令
 static bool s_cal_from_nvs;             // 目前的校正值是 NVS 來的（不是預設值）
 
 /* ========================================================================== */
@@ -70,6 +76,9 @@ static void reply(const char *fmt, ...)
     fputc('\n', stdout);
     fflush(stdout);
     funlockfile(stdout);
+    if (s_reply_ble) {
+        ble_cup_tool_notify(buf);   // 藍牙來的指令：同一行也用 Notify 回（0.8.0 起）
+    }
 }
 
 static const char *pose_word(cup_pose_t p)
@@ -301,7 +310,7 @@ static void cmd_help(void)
     funlockfile(stdout);
 }
 
-static void handle_line(char *line)
+static void handle_line(char *line, bool from_ble)
 {
     // 去掉前後空白、轉大寫比對指令
     while (*line == ' ' || *line == '\t') line++;
@@ -330,10 +339,10 @@ static void handle_line(char *line)
     } else if (strncmp(line, "MEASURE", 7) == 0) {
         cmd_measure((uint32_t)strtoul(line + 7, NULL, 10));
     } else if (strcmp(line, "LIVE 1") == 0) {
-        s_live = true;
+        if (from_ble) s_live_ble = true; else s_live_usb = true;
         reply("@OK LIVE 1");
     } else if (strcmp(line, "LIVE 0") == 0) {
-        s_live = false;
+        if (from_ble) s_live_ble = false; else s_live_usb = false;
         reply("@OK LIVE 0");
     } else if (strcmp(line, "HELP") == 0) {
         cmd_help();
@@ -350,9 +359,11 @@ static void send_live(void)
     if (!s.have_e) {
         return;
     }
+    s_reply_ble = s_live_ble;
     reply("@LIVE e0=%u e1=%u pct=%.1f pose=%s moving=%d", (unsigned)s.e0, (unsigned)s.e1,
           cup_water_e0_to_pct((float)s.e0), s.have_motion ? pose_word(s.pose) : "unknown",
           s.have_motion && s.moving ? 1 : 0);
+    s_reply_ble = false;
 }
 
 static void tool_task(void *arg)
@@ -361,15 +372,27 @@ static void tool_task(void *arg)
     size_t n = 0;
     bool overflow = false;
     uint32_t last_live = now_ms();
+    char ble_line[TOOL_LINE_MAX];
     for (;;) {
         uint8_t buf[32];
-        int r = usb_serial_jtag_read_bytes(buf, sizeof(buf), pdMS_TO_TICKS(100));
+        int r = 0;
+        if (s_usb_ok) {
+            r = usb_serial_jtag_read_bytes(buf, sizeof(buf), pdMS_TO_TICKS(100));
+        } else {
+            xQueuePeek(s_ble_q, ble_line, pdMS_TO_TICKS(100));   // 沒有 USB：只等藍牙的指令
+        }
+        // 藍牙來的指令（0.8.0 起）：一樣的處理，回覆也用藍牙送
+        while (xQueueReceive(s_ble_q, ble_line, 0) == pdTRUE) {
+            s_reply_ble = true;
+            handle_line(ble_line, true);
+            s_reply_ble = false;
+        }
         for (int i = 0; i < r; i++) {
             char c = (char)buf[i];
             if (c == '\n' || c == '\r') {
                 if (!overflow && n > 0) {
                     line[n] = '\0';
-                    handle_line(line);
+                    handle_line(line, false);
                 } else if (overflow) {
                     reply("@ERR 指令太長");
                 }
@@ -381,12 +404,14 @@ static void tool_task(void *arg)
                 overflow = true;
             }
         }
-        if (s_live && tool_cmd_active() && now_ms() - last_live >= TOOL_LIVE_EVERY_MS) {
+        bool live = s_live_usb || s_live_ble;
+        if (live && tool_cmd_active() && now_ms() - last_live >= TOOL_LIVE_EVERY_MS) {
             last_live = now_ms();
             send_live();
         }
-        if (s_live && !tool_cmd_active()) {
-            s_live = false;   // 工具不見了（拔線、關掉）就停止
+        if (live && !tool_cmd_active()) {
+            s_live_usb = false;   // 工具不見了（拔線、關掉）就停止
+            s_live_ble = false;
         }
     }
 }
@@ -403,12 +428,15 @@ void tool_cmd_init(void)
     usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
     cfg.tx_buffer_size = 1024;
     esp_err_t err = usb_serial_jtag_driver_install(&cfg);
-    if (err != ESP_OK) {
-        printf("[校正] USB 序列埠驅動安裝失敗（%s），校正工具不能用\n", esp_err_to_name(err));
-        return;
+    if (err == ESP_OK) {
+        usb_serial_jtag_vfs_use_driver();
+        s_usb_ok = true;
+    } else {
+        printf("[校正] USB 序列埠驅動安裝失敗（%s），校正工具只能用藍牙\n", esp_err_to_name(err));
     }
-    usb_serial_jtag_vfs_use_driver();
-    if (xTaskCreate(tool_task, "tool_cmd", TOOL_TASK_STACK, NULL, 2, NULL) != pdPASS) {
+    // 藍牙的指令（0.8.0 起）：BLE 的 callback 放進 queue，這個 task 處理
+    s_ble_q = xQueueCreate(TOOL_BLE_QUEUE_LEN, TOOL_LINE_MAX);
+    if (s_ble_q == NULL || xTaskCreate(tool_task, "tool_cmd", TOOL_TASK_STACK, NULL, 2, NULL) != pdPASS) {
         printf("[校正] 建立指令工作失敗，校正工具不能用\n");
     }
 }
@@ -438,4 +466,27 @@ void tool_cmd_feed(const tool_sample_t *s)
 bool tool_cmd_active(void)
 {
     return s_had_cmd && now_ms() - s_last_cmd_ms < TOOL_KEEPAWAKE_MS;
+}
+
+void tool_cmd_ble_line(const uint8_t *data, size_t len)
+{
+    if (s_ble_q == NULL) {
+        return;
+    }
+    char line[TOOL_LINE_MAX];
+    if (len >= sizeof(line)) {
+        len = sizeof(line) - 1;   // 太長的截掉（之後會變成「不認得的指令」）
+    }
+    memcpy(line, data, len);
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+        len--;
+    }
+    line[len] = '\0';
+    // 在 NimBLE host task 裡：不等，滿了就丟（校正工具一次只送一個指令、會等回覆）
+    xQueueSend(s_ble_q, line, 0);
+}
+
+void tool_cmd_ble_disconnected(void)
+{
+    s_live_ble = false;
 }

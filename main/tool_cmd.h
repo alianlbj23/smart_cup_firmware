@@ -1,5 +1,6 @@
 /*
- * tool_cmd — 給電腦校正工具（tools/cup_tool.py）用的 USB 序列埠指令（韌體 0.5.0 起）
+ * tool_cmd — 給電腦校正工具（tools/cup_tool.py）用的指令：USB 序列埠（韌體 0.5.0 起）或藍牙（0.8.0 起，
+ *            Service 3c8b0020／特徵值 0021：Write 一行指令，Notify 一行 @ 回覆）
  *
  *   水位校正值存在 NVS（namespace "cupcal"），開機時載入；沒存過就用 cup_state.c 的預設值。
  *   電腦送一行文字指令（\n 或 \r 結尾），水杯回一行「@」開頭的結果：
@@ -19,6 +20,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "cup_state.h"
@@ -40,3 +42,10 @@ void tool_cmd_feed(const tool_sample_t *s);
 
 // 校正工具最近（TOOL_KEEPAWAKE_MS 內）有送指令：不要休眠、不要印表格
 bool tool_cmd_active(void);
+
+// 藍牙校正（0.8.0 起）：ble_gatt_svr.c 的 Tool Service（3c8b0020／特徵值 0021）收到一行指令時呼叫（NimBLE host task）。
+// 指令和 USB 完全一樣，由同一個 task 處理；回覆照樣印到序列埠，另外用 ble_cup_tool_notify 回給藍牙
+void tool_cmd_ble_line(const uint8_t *data, size_t len);
+
+// 藍牙斷線：停止送 @LIVE 給藍牙
+void tool_cmd_ble_disconnected(void);

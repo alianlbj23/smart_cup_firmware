@@ -19,6 +19,7 @@
 #include "services/gatt/ble_svc_gatt.h"
 
 #include "ble_ota.h"
+#include "tool_cmd.h"
 
 #include "cup_state.h"   // cup_status_encode：Device Status 的內容
 
@@ -35,6 +36,9 @@ static const ble_uuid128_t k_time_uuid   = CUP_UUID(0x02);
 static const ble_uuid128_t k_data_uuid   = CUP_UUID(0x03);
 static const ble_uuid128_t k_ack_uuid    = CUP_UUID(0x04);
 static const ble_uuid128_t k_status_uuid = CUP_UUID(0x05);
+// 藍牙校正（0.8.0 起）：獨立的 Service，指令和 USB 序列埠一樣（tool_cmd.c），App 不用
+static const ble_uuid128_t k_tool_svc_uuid = CUP_UUID(0x20);
+static const ble_uuid128_t k_tool_chr_uuid = CUP_UUID(0x21);
 
 #define MSG_WATER     0x02
 #define MSG_RAW       0x03
@@ -46,14 +50,14 @@ static const ble_uuid128_t k_status_uuid = CUP_UUID(0x05);
 #define FILL25_MAX    ((1u << 25) - 1)
 
 // access callback 用 arg 分辨是哪個 characteristic
-enum { CHR_TIME = 1, CHR_DATA, CHR_ACK, CHR_STATUS };
+enum { CHR_TIME = 1, CHR_DATA, CHR_ACK, CHR_STATUS, CHR_TOOL };
 
 /* ========================================================================== */
 /*  狀態                                                                        */
 /* ========================================================================== */
-static uint16_t s_data_handle, s_status_handle;
+static uint16_t s_data_handle, s_status_handle, s_tool_handle;
 static volatile uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
-static volatile bool s_data_sub, s_status_sub;
+static volatile bool s_data_sub, s_status_sub, s_tool_sub;
 static volatile bool s_started;
 static uint8_t s_own_addr_type;
 static char s_name[20];
@@ -130,6 +134,20 @@ static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
             return os_mbuf_append(ctxt->om, st, (uint16_t)st_len) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         }
         return BLE_ATT_ERR_READ_NOT_PERMITTED;
+    }
+
+    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR && which == CHR_TOOL) {
+        // 藍牙校正的指令：一行文字（最多 63 bytes），交給 tool_cmd 的 task 處理
+        uint8_t line[64];
+        uint16_t len = 0;
+        if (OS_MBUF_PKTLEN(ctxt->om) == 0 || OS_MBUF_PKTLEN(ctxt->om) > sizeof(line) - 1) {
+            return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        }
+        if (ble_hs_mbuf_to_flat(ctxt->om, line, sizeof(line), &len) != 0) {
+            return BLE_ATT_ERR_UNLIKELY;
+        }
+        tool_cmd_ble_line(line, len);
+        return 0;
     }
 
     if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
@@ -213,6 +231,21 @@ static const struct ble_gatt_svc_def k_svcs[] = {
             { 0 },
         },
     },
+    {
+        // 藍牙校正（0.8.0 起）：Write 一行指令、Notify 一行 @ 回覆
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &k_tool_svc_uuid.u,
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            {
+                .uuid = &k_tool_chr_uuid.u,
+                .access_cb = chr_access,
+                .arg = (void *)CHR_TOOL,
+                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_NOTIFY,
+                .val_handle = &s_tool_handle,
+            },
+            { 0 },
+        },
+    },
     { 0 },
 };
 
@@ -240,6 +273,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         s_data_sub = false;
         s_status_sub = false;
         ble_ota_on_disconnect();   // 藍牙更新到一半斷線：取消，舊韌體不受影響
+        s_tool_sub = false;
+        tool_cmd_ble_disconnected();   // 藍牙校正：停止送 @LIVE
         if (s_started) {
             advertise();
         }
@@ -260,6 +295,12 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             printf("[BLE] Data Notify %s\n", s_data_sub ? "已訂閱，開始送資料" : "取消訂閱");
         } else if (event->subscribe.attr_handle == s_status_handle) {
             s_status_sub = event->subscribe.cur_notify;
+        } else if (event->subscribe.attr_handle == s_tool_handle) {
+            s_tool_sub = event->subscribe.cur_notify;
+            printf("[BLE] 校正工具%s\n", s_tool_sub ? "用藍牙連上了" : "取消訂閱");
+            if (!s_tool_sub) {
+                tool_cmd_ble_disconnected();
+            }
         }
         return 0;
 
@@ -500,6 +541,24 @@ bool ble_cup_take_event_ack(uint16_t *seq)
 uint32_t ble_cup_time_sync_count(void)
 {
     return s_time_sync_count;
+}
+
+bool ble_cup_tool_notify(const char *line)
+{
+    uint16_t conn = s_conn;
+    if (conn == BLE_HS_CONN_HANDLE_NONE || !s_tool_sub) {
+        return false;
+    }
+    size_t len = strlen(line);
+    uint16_t mtu = ble_att_mtu(conn);
+    if (mtu > 3 && len > (size_t)(mtu - 3)) {
+        len = mtu - 3;   // 一個 Notify 放不下就截掉（@ 回覆最長約 130 bytes，MTU 通常 ≥ 185）
+    }
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(line, (uint16_t)len);
+    if (om == NULL) {
+        return false;
+    }
+    return ble_gatts_notify_custom(conn, s_tool_handle, om) == 0;   // om 由 NimBLE 釋放
 }
 
 void ble_cup_set_ota_mode(bool on)
