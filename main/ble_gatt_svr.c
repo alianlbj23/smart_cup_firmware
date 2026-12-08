@@ -18,6 +18,8 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 
+#include "ble_ota.h"
+
 #include "cup_state.h"   // cup_status_encode：Device Status 的內容
 
 /* ========================================================================== */
@@ -79,10 +81,18 @@ static const struct ble_gap_upd_params k_conn_doze = {
     .latency = 0, .supervision_timeout = 600, // 6 秒
     .min_ce_len = 0, .max_ce_len = 0,
 };
+static const struct ble_gap_upd_params k_conn_ota = {
+    .itvl_min = 12, .itvl_max = 24,          // 15～30 ms：藍牙更新韌體時傳快一點（macOS 不接受 15 ms 以下）
+    .latency = 0, .supervision_timeout = 400, // 4 秒
+    .min_ce_len = 0, .max_ce_len = 0,
+};
+static volatile bool s_ota_mode;
 
 static void request_conn_params(uint16_t conn)
 {
-    int rc = ble_gap_update_params(conn, s_low_power ? &k_conn_doze : &k_conn_fast);
+    // 藍牙更新中優先；其次看是不是休眠中
+    const struct ble_gap_upd_params *p = s_ota_mode ? &k_conn_ota : s_low_power ? &k_conn_doze : &k_conn_fast;
+    int rc = ble_gap_update_params(conn, p);
     if (rc != 0) {
         printf("[BLE] 要求更新連線參數失敗 rc=%d\n", rc);
     }
@@ -229,6 +239,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         s_conn = BLE_HS_CONN_HANDLE_NONE;
         s_data_sub = false;
         s_status_sub = false;
+        ble_ota_on_disconnect();   // 藍牙更新到一半斷線：取消，舊韌體不受影響
         if (s_started) {
             advertise();
         }
@@ -363,9 +374,17 @@ esp_err_t ble_cup_init(void)
 
     ble_svc_gap_init();
     ble_svc_gatt_init();
+    ble_ota_init();
     int rc = ble_gatts_count_cfg(k_svcs);
     if (rc == 0) {
         rc = ble_gatts_add_svcs(k_svcs);
+    }
+    // 藍牙更新韌體（0.7.0 起，獨立的 service，手機 App 不受影響）
+    if (rc == 0) {
+        rc = ble_gatts_count_cfg(ble_ota_services());
+    }
+    if (rc == 0) {
+        rc = ble_gatts_add_svcs(ble_ota_services());
     }
     if (rc != 0) {
         printf("[BLE] 註冊 GATT 服務失敗 rc=%d\n", rc);
@@ -481,6 +500,23 @@ bool ble_cup_take_event_ack(uint16_t *seq)
 uint32_t ble_cup_time_sync_count(void)
 {
     return s_time_sync_count;
+}
+
+void ble_cup_set_ota_mode(bool on)
+{
+    if (s_ota_mode == on) {
+        return;
+    }
+    s_ota_mode = on;
+    uint16_t conn = s_conn;
+    if (s_started && conn != BLE_HS_CONN_HANDLE_NONE) {
+        request_conn_params(conn);
+    }
+}
+
+uint8_t ble_cup_battery(void)
+{
+    return s_battery;
 }
 
 void ble_cup_set_low_power(bool on)

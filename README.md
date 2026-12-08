@@ -128,16 +128,41 @@ idf.py -p /dev/ttyACM0 flash monitor
 2. 解壓縮，裡面有 `FLASHING.txt`（燒錄說明）。只需要 Python 的 esptool（`pip install esptool`），兩種燒法：
 
 ```bash
-# A. 建議：分開燒 bootloader、分割表、程式，flash 裡未確認的喝水事件會保留
+# A. 建議：分開燒 bootloader、分割表、otadata（0.7.0 起）、程式，flash 裡未確認的喝水事件會保留
 python -m esptool --chip esp32c6 -p <序列埠> -b 460800 write-flash @flash_args
 
 # B. 單一檔案：從 0x0 整段蓋過去，中間的 NVS 區也會被清空（校正值、未確認的喝水事件、boot_id 都會不見）
 python -m esptool --chip esp32c6 -p <序列埠> -b 460800 write-flash 0x0 smart_cup_firmware-v<版本>-<commit>-merged.bin
 ```
 
+韌體 0.7.0 起改用 OTA 分割表（見 [partitions.csv](partitions.csv)），燒錄檔多了 `ota_data_initial.bin`，程式從 0x10000 搬到 0x20000，`flash_args` 會一起寫好。從 0.6.0 以前升級的**第一次要用 USB 燒**（用 `flash_args` 或校正工具的「燒錄韌體」），之後才能用藍牙更新；NVS 的位置沒變，校正值和未確認的喝水事件都會保留。
+
 **發版**：改 `main/ble_gatt_svr.h` 的 `CUP_FW_MAJOR／MINOR／PATCH` 推上 main，單元測試、韌體建置、三平台工具打包都通過後，CI 會自動建 `v<版號>` tag 和 GitHub Release，附上韌體檔、三平台工具（`SmartCupTool-macOS.zip`、`SmartCupTool-Windows.zip`、`SmartCupTool-Linux.zip`）和 `SHA256SUMS.txt`。Release 先建成 draft，全部檔案上傳完才發布，所以工具不會看到缺檔的版本。這個版號已經有發布過、而且有 `SHA256SUMS.txt` 的 Release 就不發版，不用手動打 tag；上次發版中途失敗的話，在 Actions 按 Re-run 或再推一次 main 就會補上。只有推上 main 會發版（手動推 tag 不會觸發）。
 
 GitHub 上建置失敗時（例如編譯警告，v6 會當成錯誤），Actions 分頁會顯示紅色叉叉，點進去看 log。
+
+### 用藍牙更新韌體（0.7.0 起）
+
+水杯已經是 0.7.0 以上時，不用接線，用電腦的藍牙就能更新（目前是命令列工具 [tools/ble_ota.py](tools/ble_ota.py)，之後會加進校正工具）：
+
+```bash
+.venv/bin/pip install bleak                                         # 第一次
+.venv/bin/python tools/ble_ota.py                                   # 燒本機的 build/smart_cup_test.bin
+.venv/bin/python tools/ble_ota.py 下載的資料夾/smart_cup_test.bin    # 燒 Release／Actions 下載的
+.venv/bin/python tools/ble_ota.py --name SmartCup-E0CE              # 附近有好幾個水杯時指定
+```
+
+工具會檢查 .bin 是不是水杯的韌體、顯示水杯目前的版本和電量，確認後開始傳送（實測 769 KB 約 33 秒，macOS），傳完重新連線確認版本。**手機 App 要先斷開**，同一時間只能有一個程式連著水杯。
+
+安全機制：
+
+- flash 有兩個韌體區（`ota_0`／`ota_1`）。新韌體寫進「沒在用的那一個」，寫完比對 SHA-256、ESP-IDF 驗證映像檔都通過，才切換開機。**傳到一半斷線、沒電、取消，舊韌體都不受影響**，重傳就好（還會從斷掉的地方續傳）。
+- 新韌體開機後試用：BLE 啟動、正常跑 15 秒才確認成功（序列埠 `[OTA] … 確認更新成功`）。**確認前當機或重開機，會自動退回舊版**。所以更新完 15 秒內不要打開序列埠（打開序列埠可能讓板子重開機，會被當成新韌體失敗而退回舊版）。
+- 水杯只接受晶片是 ESP32-C6、專案名稱是 `smart_cup_test` 的韌體；只靠電池、電量低於 30% 時拒絕更新（接著 USB 有外部供電時不檢查）。
+- **還沒有防止別人亂更新**：附近任何人用同樣的工具都能更新這個水杯。要防的話之後可以加韌體簽章（README、HANDOFF 有記錄）。
+- 校正值、未確認的喝水事件存在 NVS，藍牙更新不會動到。
+
+序列埠會印 `[OTA] 開始接收新韌體`、`[OTA] 新韌體版本 0.7.1（目前 0.7.0）`、`[OTA] 新韌體寫入完成`、重開機後 `[OTA] 從 ota_1 開機（韌體 0.7.1）：藍牙更新的新韌體試用中 …`。協定（Service `3c8b0010-…`，和 App 用的資料 Service 分開）見 [main/ota_proto.h](main/ota_proto.h)。
 
 ### 開機後會看到什麼
 
@@ -612,6 +637,9 @@ main/main.c          接線測試、即時量測迴圈、序列埠顯示、休�
 main/cup_state.c/.h  水位換算與保持、姿態（俯仰／翻滾／傾斜、分類、移動判斷）、喝水／加水事件偵測、電量 %（純計算）
 main/drink_log.c/.h  喝水事件存 flash（NVS 環形佇列）、ACK、對時換算、補傳
 main/tool_cmd.c/.h   校正工具的 USB 序列埠指令；水位校正值存 NVS（0.5.0 起）
+main/ble_ota.c/.h    藍牙更新韌體（0.7.0 起）：OTA Service、寫 flash 的 task、試用確認
+main/ota_proto.c/.h  藍牙更新的封包格式（純計算，有 host 單元測試）
+partitions.csv       分割表（0.7.0 起）：nvs、phy_init、otadata、ota_0、ota_1
 main/ble_gatt_svr.c/.h  BLE GATT Server（NimBLE）：廣播、對時、Data Notify、ACK、Device Status
 main/CMakeLists.txt  用到的 ESP-IDF 元件（esp_driver_i2c、esp_driver_gpio、esp_adc、esp_timer、bt、nvs_flash、esp_driver_usb_serial_jtag、esp_pm）
 sdkconfig.defaults   主控台走 USB Serial/JTAG、4MB Flash、NimBLE、電源管理（自動淺眠）
@@ -620,6 +648,7 @@ tools/cup_tool.py    校正工具（視窗程式）：量空杯／滿杯、寫�
 tools/cup_updater.py 校正工具的自動更新（查 Release、下載、比對 SHA256SUMS.txt、替換）；測試在 tools/tests/（開發套件 tools/requirements-dev.txt）
 tools/secret_guard.py  擋敏感資料：敏感檔名＋gitleaks（git hook 和 CI 共用）；tools/setup_hooks.sh 安裝 hook（選單）
 .githooks/           pre-commit、pre-push hook（呼叫 secret_guard.py）
+tools/ble_ota.py     用藍牙更新韌體（命令列，要 bleak）
 tools/ble_check.py   用電腦模擬 App 測試 BLE（含 0x07 的 ACK；--no-ack 測重送）
 test/host/           cup_state.c 事件偵測、Device Status 內容的單元測試，在電腦上跑（sh test/host/run.sh）
 tools/ble_watch.py   休眠測試：印出 BLE 廣播出現／消失的時間軸

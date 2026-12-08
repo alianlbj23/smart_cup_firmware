@@ -25,3 +25,10 @@ CONFIG_ESP_PHY_MAC_BB_PD=y
 CONFIG_ESP_SLEEP_POWER_DOWN_FLASH=y
 # 接著電腦 USB 時不自動淺眠，序列埠 monitor 才不會斷
 CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
+
+# 藍牙更新韌體（OTA，0.7.0 起）：自訂分割表（兩個韌體區，見 partitions.csv）。
+# 新韌體開機後要呼叫 esp_ota_mark_app_valid_cancel_rollback() 才算成功（main.c：BLE 啟動並跑 15 秒後），
+# 還沒標記就重開機（當機、看門狗）時 bootloader 自動退回舊版
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

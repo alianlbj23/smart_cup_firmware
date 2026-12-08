@@ -34,6 +34,9 @@
  *                 App 收到後要寫 3-byte ACK，韌體才把它從 flash 刪除；沒收到 ACK 會重送（同一筆可能收到不只一次，
  *                 App 要回 ACK 並自己去重）。連線中即時送，斷線時存著，重新訂閱 1.5 秒後依序補傳，一次只在途一筆
  *
+ * 藍牙更新韌體（0.7.0 起）：另一個 Service 3c8b0010-…（Control 0011、Data 0012），格式見 ota_proto.h，
+ * 電腦端 tools/ble_ota.py。和 App 的資料協定無關，App 不用改。
+ *
  * 改協定時 App（smart_cup_app）的 lib/services/cup_protocol.dart 要同步改。
  *
  * 廣播名稱「SmartCup-XXXX」，XXXX = BLE 位址最後兩個 byte。
@@ -45,7 +48,7 @@
 #include "esp_err.h"
 
 #define CUP_FW_MAJOR 0
-#define CUP_FW_MINOR 6
+#define CUP_FW_MINOR 7
 #define CUP_FW_PATCH 0
 
 // App 訂閱 Data Notify 後等多久才補送目前狀態與未確認的事件（太早送，App 可能還沒準備好接收而漏掉）
@@ -87,6 +90,12 @@ uint32_t ble_cup_time_sync_count(void);
 // 休眠（淺眠）時呼叫 true：連線中改用長連線間隔（約 0.5～1 秒）、沒連線時放慢廣播（1 秒），省電但連線不斷；
 // 醒來呼叫 false 恢復
 void ble_cup_set_low_power(bool on);
+
+// 藍牙更新韌體中（ble_ota.c 呼叫）：連線間隔改成 15～30 ms，結束後恢復（休眠中就用休眠的參數）
+void ble_cup_set_ota_mode(bool on);
+
+// 最後一次量到的電量 %（0xFF = 未知）
+uint8_t ble_cup_battery(void);
 
 // App 每訂閱一次 Data Notify 就加 1（主程式用來判斷「剛訂閱」，馬上補送目前狀態）
 uint32_t ble_cup_subscribe_count(void);

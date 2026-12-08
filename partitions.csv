@@ -1,0 +1,9 @@
+# 分割表（韌體 0.7.0 起，藍牙更新韌體用）：兩個韌體區 ota_0／ota_1 輪流用，otadata 記錄從哪一個開機。
+# nvs、phy_init 和 0.6.0 以前（單一韌體）的位置、大小完全一樣：從舊版改過來時，校正值、未確認的喝水事件都會保留。
+# 從舊版改過來要用 USB 燒一次（flash_args 會一起寫分割表、bootloader、清空 otadata），之後就能用藍牙更新。
+# Name,   Type, SubType, Offset,   Size
+nvs,      data, nvs,     0x9000,   0x6000
+phy_init, data, phy,     0xf000,   0x1000
+otadata,  data, ota,     0x10000,  0x2000
+ota_0,    app,  ota_0,   0x20000,  0x1E0000
+ota_1,    app,  ota_1,   0x200000, 0x1E0000

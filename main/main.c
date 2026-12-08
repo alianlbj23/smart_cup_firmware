@@ -44,6 +44,7 @@
 #include "ble_gatt_svr.h"
 #include "drink_log.h"
 #include "tool_cmd.h"
+#include "ble_ota.h"
 
 /* ========================================================================== */
 /*  腳位（XIAO ESP32-C6 的 Dx 標示 → GPIO 編號）                                */
@@ -89,6 +90,7 @@
 #ifndef DOZE_IDLE_MS
 #define DOZE_IDLE_MS            30000   // 靜止 30 秒就休眠（從最後一次移動或 App 連上算起，取較晚的）
 #endif
+#define OTA_CONFIRM_MS          15000   // 藍牙更新的新韌體開機後正常運作多久才確認成功（見 ble_ota.c）
 #define DOZE_POLL_MS            250     // 休眠中每 250 ms 看一次 D1（IMU 的 INT 是閂鎖的，不會漏掉）
 #define DOZE_KEEPALIVE_MS       10000   // 休眠中每 10 秒送一次 STATE，讓 App 知道還在休眠
 #define DOZE_WATER_CHECK_MS     5000    // 休眠中每 5 秒量一次水位
@@ -1260,7 +1262,7 @@ static void doze_loop(uint32_t idle_ms, const cup_motion_t *last)
     (void)cup_water_get(&sent_pct);
 
     // 杯子被拿起（D1）或電腦的校正工具送指令（要即時量測）就醒來
-    while (gpio_get_level(PIN_IMU_INT) == 0 && !tool_cmd_active()) {
+    while (gpio_get_level(PIN_IMU_INT) == 0 && !tool_cmd_active() && !ble_ota_active()) {
         vTaskDelay(pdMS_TO_TICKS(DOZE_POLL_MS));
         uint32_t now = uptime_ms();
         uint32_t secs = (now - start) / 1000;
@@ -1321,7 +1323,8 @@ static void doze_loop(uint32_t idle_ms, const cup_motion_t *last)
     cup_event_wake(drink_log_clock_ms());   // 喚醒 = 杯子被動到，視為離開穩定
     ble_cup_set_low_power(false);
     ble_cup_send_state(CUP_STATE_ACTIVE, 0);
-    printf("[休眠] %s，喚醒（休眠了 %" PRIu32 " 秒）\n", tool_cmd_active() ? "校正工具送來指令" : "偵測到移動", dozed_s);
+    printf("[休眠] %s，喚醒（休眠了 %" PRIu32 " 秒）\n",
+           ble_ota_active() ? "開始藍牙更新韌體" : tool_cmd_active() ? "校正工具送來指令" : "偵測到移動", dozed_s);
 }
 
 // 欄寬（以終端機顯示寬度計算，中文字算 2 格）
@@ -1405,9 +1408,16 @@ static void live_loop(void)
     bool have_e = false;
     uint16_t e0 = 0, e1 = 0;
     int bat_mv = -1;
+    bool ota_checked = false;                             // 藍牙更新的新韌體確認過了沒
 
     while (true) {
         uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+
+        // 藍牙更新的新韌體：BLE 啟動、開機 15 秒都沒出事就確認成功（確認前當機會自動退回舊版）
+        if (!ota_checked && now_ms >= OTA_CONFIRM_MS && ble_cup_state() != BLE_CUP_OFF) {
+            ota_checked = true;
+            ble_ota_mark_valid_if_pending();
+        }
 
         // ---- 讀感測器 ----
         if (s_imu_ready) {
@@ -1487,7 +1497,8 @@ static void live_loop(void)
         }
         int32_t sleep_left_ms = -1;
         if (have_motion) {   // 沒有 IMU（休眠後叫不醒）時不休眠
-            if (idle_ms >= DOZE_IDLE_MS && !tool_cmd_active()) {   // 校正工具連著時不休眠
+            // 校正工具連著、藍牙更新韌體中都不休眠
+            if (idle_ms >= DOZE_IDLE_MS && !tool_cmd_active() && !ble_ota_active()) {
                 doze_loop(idle_ms, &motion);   // 杯子被拿起才返回
                 // 回到即時量測：重新開始計時，馬上補送一次姿態與水位
                 tick = 0;
@@ -1686,6 +1697,9 @@ void app_main(void)
 
     // 水位校正值（flash 裡有就用，沒有用預設）、電腦校正工具的序列埠指令（tools/cup_tool.py）
     tool_cmd_init();
+
+    // 從哪個分割區開機、是不是藍牙更新後試用中的新韌體
+    ble_ota_print_boot_info();
 
     // BLE：廣播 SmartCup-XXXX，App 連上並訂閱後開始推送水位、姿態
     err = ble_cup_init();

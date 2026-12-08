@@ -15,3 +15,10 @@ cc -std=c11 -Wall -Wextra -Werror -O1 -I stub -I ../../main \
    -DEVT_STATIC_DROP_ENABLE=0 -DTEST_STATIC_DISABLED \
    ../../main/cup_state.c test_cup_event.c -lm -o build/test_cup_event_static_off
 ./build/test_cup_event_static_off
+
+# 藍牙更新韌體（OTA）的封包格式
+echo
+echo "=== ota_proto ==="
+cc -std=c11 -Wall -Wextra -Werror -O1 -I ../../main \
+   ../../main/ota_proto.c test_ota_proto.c -o build/test_ota_proto
+./build/test_ota_proto

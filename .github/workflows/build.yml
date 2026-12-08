@@ -56,7 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # 在 espressif/idf:v6.1 容器裡建置；merge-bin 把 bootloader、分割表、程式合成一個從 0x0 開始的檔案
+      # 在 espressif/idf:v6.1 容器裡建置；merge-bin 把 bootloader、分割表、otadata（0.7.0 起）、程式合成一個從 0x0 開始的檔案
       - name: 建置並產生單一燒錄檔
         uses: espressif/esp-idf-ci-action@v1.2.0
         with:
@@ -75,6 +75,8 @@ jobs:
           cp build/bootloader/bootloader.bin      dist/bootloader.bin
           cp build/partition_table/partition-table.bin dist/partition-table.bin
           cp build/smart_cup_test.bin             dist/smart_cup_test.bin
+          # 0.7.0 起（OTA 分割表）flash_args 多一行 0x10000 ota_data_initial.bin（清空 otadata，從 ota_0 開機）
+          cp build/ota_data_initial.bin           dist/ota_data_initial.bin
           cp build/smart_cup_test.elf             dist/smart_cup_test.elf
           # flash_args 裡的路徑改成和 dist 同一層，解壓後在資料夾裡直接 esptool write-flash @flash_args
           sed -e 's#bootloader/##; s#partition_table/##' build/flash_args > dist/flash_args

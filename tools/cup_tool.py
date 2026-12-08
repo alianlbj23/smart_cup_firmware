@@ -186,6 +186,16 @@ class CupLink:
 # ============================================================================
 #  韌體檔案
 # ============================================================================
+def flash_args_files(text: str) -> list[str]:
+    """flash_args 裡「位址 檔案」行的檔名（依出現順序）"""
+    files = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].startswith("0x"):
+            files.append(parts[1])
+    return files
+
+
 def read_flash_args(folder: Path) -> list[str]:
     """把 flash_args（--flash-mode … 和「位址 檔案」）轉成 esptool 參數，檔案改成絕對路徑"""
     text = (folder / "flash_args").read_text()
@@ -205,7 +215,9 @@ def read_flash_args(folder: Path) -> list[str]:
 # 燒錄說明檔：Release 的檔名不能有中文（GitHub 會改成 default.txt），內容還是中文。舊的 Actions zip 是 燒錄說明.txt
 FLASH_NOTE = "FLASHING.txt"
 _OLD_FLASH_NOTE = "燒錄說明.txt"
-RELEASE_FIRMWARE_FILES = frozenset({"flash_args", "bootloader.bin", "partition-table.bin", "smart_cup_test.bin", FLASH_NOTE})
+# Release 要下載哪些燒錄檔由 flash_args 決定（0.7.0 起多了 ota_data_initial.bin，程式從 0x10000 搬到 0x20000），
+# 新舊版 Release 都能燒。FLASHING.txt 有就順便下載（只用來顯示版號）
+RELEASE_FLASH_ARGS = "flash_args"
 
 
 def firmware_version(folder: Path) -> str:
@@ -231,17 +243,39 @@ def download_latest_release(dest: Path, log) -> Path:
         raise CupError(f"讀取 GitHub Release 失敗：{e}")
     except OSError as e:
         raise CupError(f"連不上 GitHub：{e}")
-    want = RELEASE_FIRMWARE_FILES
     assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
-    missing = want - set(assets) - {FLASH_NOTE}
+    tag = rel.get("tag_name")
+    if RELEASE_FLASH_ARGS not in assets:
+        raise CupError(f"Release {tag} 缺少檔案：{RELEASE_FLASH_ARGS}")
+    log(f"[韌體] 下載 GitHub Release {tag} …")
+    _download_asset(assets, RELEASE_FLASH_ARGS, dest, ctx)
+    try:
+        files = flash_args_files((dest / RELEASE_FLASH_ARGS).read_text(encoding="utf-8"))
+    except UnicodeDecodeError:
+        raise CupError(f"Release {tag} 的 {RELEASE_FLASH_ARGS} 不是文字檔")
+    if not files:
+        raise CupError(f"Release {tag} 的 {RELEASE_FLASH_ARGS} 裡沒有要燒的檔案")
+    # 只接受和 flash_args 同一層的檔名（CI 的 sed 已經把路徑去掉），不能寫到下載資料夾外面
+    bad = [f for f in files if "/" in f or "\\" in f or f in (".", "..", RELEASE_FLASH_ARGS)]
+    if bad:
+        raise CupError(f"Release {tag} 的 {RELEASE_FLASH_ARGS} 裡有不合法的檔名：{', '.join(bad)}")
+    missing = [f for f in files if f not in assets]
     if missing:
-        raise CupError(f"Release {rel.get('tag_name')} 缺少檔案：{', '.join(sorted(missing))}")
-    log(f"[韌體] 下載 GitHub Release {rel.get('tag_name')} …")
-    for name in want & set(assets):
-        req = urllib.request.Request(assets[name], headers={"User-Agent": "cup-tool"})
+        raise CupError(f"Release {tag} 缺少 {RELEASE_FLASH_ARGS} 要燒的檔案：{', '.join(missing)}")
+    for name in dict.fromkeys(files):
+        _download_asset(assets, name, dest, ctx)
+    if FLASH_NOTE in assets:
+        _download_asset(assets, FLASH_NOTE, dest, ctx)
+    return dest
+
+
+def _download_asset(assets: dict[str, str], name: str, dest: Path, ctx) -> None:
+    req = urllib.request.Request(assets[name], headers={"User-Agent": "cup-tool"})
+    try:
         with urllib.request.urlopen(req, context=ctx, timeout=60) as r:
             (dest / name).write_bytes(r.read())
-    return dest
+    except OSError as e:
+        raise CupError(f"下載 {name} 失敗：{e}")
 
 
 def prepare_folder(path: Path, tmp: Path) -> Path:
