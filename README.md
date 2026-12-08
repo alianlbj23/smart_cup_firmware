@@ -143,10 +143,14 @@ GitHub 上建置失敗時（例如編譯警告，v6 會當成錯誤），Actions
 
 ### 用藍牙更新韌體（0.7.0 起）
 
-水杯已經是 0.7.0 以上時，不用接線，用電腦的藍牙就能更新（目前是命令列工具 [tools/ble_ota.py](tools/ble_ota.py)，之後會加進校正工具）：
+水杯已經是 0.7.0 以上時，不用接線，用電腦的藍牙就能更新。
+
+**用校正工具（0.7.1 起）**：「3. 燒錄韌體」選 **藍牙** → 自動掃描附近的水杯（或按「掃描水杯」）→ 選水杯 → 按「下載 GitHub 最新版並燒錄」（或選檔案、本機 build/）→ 確認版本和電量 → 進度條跑完後，工具會等新韌體試用 15 秒確認成功才結束。不用先按上面的「連線」；如果 USB 連著，工具會先斷開（避免試用期間打開序列埠讓它退回舊版）。0.7.0 以前的韌體工具會拒絕用藍牙燒（燒下去就沒有藍牙更新功能了，要燒舊版請用 USB）。macOS 第一次用藍牙時系統會詢問藍牙權限，按允許。
+
+**用命令列**（[tools/ble_ota.py](tools/ble_ota.py)，校正工具用的也是這裡的 `update()`）：
 
 ```bash
-.venv/bin/pip install bleak                                         # 第一次
+.venv/bin/pip install -r tools/requirements-cup-tool.txt            # 第一次（含 bleak）
 .venv/bin/python tools/ble_ota.py                                   # 燒本機的 build/smart_cup_test.bin
 .venv/bin/python tools/ble_ota.py 下載的資料夾/smart_cup_test.bin    # 燒 Release／Actions 下載的
 .venv/bin/python tools/ble_ota.py --name SmartCup-E0CE              # 附近有好幾個水杯時指定
@@ -277,7 +281,7 @@ python3 -m venv .venv
 
 工具會自動檢查的：讀值跳動太大（杯子在動、手太近）、量測期間不是直立靜止、空杯和滿杯差距太小、**杯底 RL 從空杯到滿杯幾乎沒變**（杯子沒壓到保護套底部，滿杯會少算約 10%）。
 
-工具的「燒錄韌體」可以燒 GitHub 最新 Release、Actions 下載的 zip、或本機的 `build/`，都用 `flash_args` 分開燒，**會保留 flash 裡的校正值和未確認的喝水事件**。
+工具的「燒錄韌體」可以燒 GitHub 最新 Release、Actions 下載的 zip、或本機的 `build/`。燒錄方式選 **USB 線**時用 `flash_args` 分開燒；選 **藍牙**（水杯 0.7.0 起）時只傳程式本體 `smart_cup_test.bin`（見[第 3 節](#用藍牙更新韌體070-起)）。兩種都**會保留 flash 裡的校正值和未確認的喝水事件**。
 
 工具和水杯之間的序列埠指令（也可以在 `idf.py monitor` 裡直接打）見 [main/tool_cmd.h](main/tool_cmd.h)：`PING`、`CAL?`、`CAL SET <空杯> <滿杯>`、`CAL RESET`、`MEASURE <毫秒>`、`LIVE 1`、`HELP`。
 
@@ -648,7 +652,7 @@ tools/cup_tool.py    校正工具（視窗程式）：量空杯／滿杯、寫�
 tools/cup_updater.py 校正工具的自動更新（查 Release、下載、比對 SHA256SUMS.txt、替換）；測試在 tools/tests/（開發套件 tools/requirements-dev.txt）
 tools/secret_guard.py  擋敏感資料：敏感檔名＋gitleaks（git hook 和 CI 共用）；tools/setup_hooks.sh 安裝 hook（選單）
 .githooks/           pre-commit、pre-push hook（呼叫 secret_guard.py）
-tools/ble_ota.py     用藍牙更新韌體（命令列，要 bleak）
+tools/ble_ota.py     用藍牙更新韌體（命令列；校正工具的「燒錄方式：藍牙」也用它），要 bleak
 tools/ble_check.py   用電腦模擬 App 測試 BLE（含 0x07 的 ACK；--no-ack 測重送）
 test/host/           cup_state.c 事件偵測、Device Status 內容的單元測試，在電腦上跑（sh test/host/run.sh）
 tools/ble_watch.py   休眠測試：印出 BLE 廣播出現／消失的時間軸

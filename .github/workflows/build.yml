@@ -135,6 +135,10 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           pyinstaller --noconfirm --windowed --name SmartCupTool --collect-data esptool --paths tools --add-data "VERSION:." tools/cup_tool.py
+          # 藍牙更新韌體：macOS 要在 Info.plist 寫用途說明，沒寫的話 App 一碰藍牙就被系統結束。改 plist 後要重新簽章（ad-hoc）
+          /usr/libexec/PlistBuddy -c "Add :NSBluetoothAlwaysUsageDescription string 用藍牙更新水杯的韌體" dist/SmartCupTool.app/Contents/Info.plist
+          codesign --force --deep --sign - dist/SmartCupTool.app
+          codesign --verify --deep dist/SmartCupTool.app
           dist/SmartCupTool.app/Contents/MacOS/SmartCupTool --self-test
           ditto -c -k --keepParent dist/SmartCupTool.app SmartCupTool-macOS.zip
       - name: 打包（Windows）

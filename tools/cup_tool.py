@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-智慧水杯校正工具（韌體 0.5.0 起）：用 USB 連水杯，量空杯、量滿杯、把校正值寫進水杯的 flash，也可以燒錄韌體。
+智慧水杯校正工具（韌體 0.5.0 起）：用 USB 連水杯，量空杯、量滿杯、把校正值寫進水杯的 flash，也可以燒錄韌體
+（USB 線，或韌體 0.7.0 起用藍牙，藍牙的部分在 tools/ble_ota.py）。
 
     python3 -m venv .venv
     .venv/bin/pip install -r tools/requirements-cup-tool.txt
@@ -15,6 +16,7 @@ Linux 要 sudo apt install python3-tk、Windows 的官方安裝檔內建。
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import functools
 import json
@@ -413,12 +415,40 @@ class App:
 
         fw = ttk.LabelFrame(self.root, text="3. 燒錄韌體（會保留 flash 裡的校正值和未確認的喝水事件）")
         fw.pack(fill="x", **pad)
-        self.fw_btn_release = ttk.Button(fw, text="下載 GitHub 最新版並燒錄", command=self.flash_release)
-        self.fw_btn_release.grid(row=0, column=0, padx=6, pady=6)
-        self.fw_btn_file = ttk.Button(fw, text="選擇檔案燒錄（Actions 的 zip 或資料夾）…", command=self.flash_file)
-        self.fw_btn_file.grid(row=0, column=1, padx=6)
-        self.fw_btn_build = ttk.Button(fw, text="燒錄本機 build/", command=self.flash_build)
-        self.fw_btn_build.grid(row=0, column=2, padx=6)
+        # 燒錄方式：USB 線（上面「1. 連線」選的序列埠）或藍牙（韌體 0.7.0 起，不用接線）
+        mode_row = ttk.Frame(fw)
+        mode_row.pack(fill="x", padx=6, pady=(6, 2))
+        ttk.Label(mode_row, text="燒錄方式：").pack(side="left")
+        self.fw_mode = tk.StringVar(value="usb")
+        ttk.Radiobutton(mode_row, text="USB 線（用上面選的序列埠）", variable=self.fw_mode, value="usb",
+                        command=self._on_mode).pack(side="left", padx=4)
+        ttk.Radiobutton(mode_row, text="藍牙（水杯韌體 0.7.0 起，不用接線）", variable=self.fw_mode, value="ble",
+                        command=self._on_mode).pack(side="left", padx=4)
+        cup_row = ttk.Frame(fw)
+        cup_row.pack(fill="x", padx=6, pady=2)
+        ttk.Label(cup_row, text="藍牙水杯：").pack(side="left")
+        self.cup_var = tk.StringVar()
+        self.cup_map: dict[str, str] = {}
+        self.cup_box = ttk.Combobox(cup_row, textvariable=self.cup_var, width=44, state="readonly")
+        self.cup_box.pack(side="left", padx=4)
+        self.cup_box.bind("<<ComboboxSelected>>", lambda _e: self._update_buttons())
+        self.scan_btn = ttk.Button(cup_row, text="掃描水杯", command=self.scan_cups)
+        self.scan_btn.pack(side="left", padx=4)
+        ttk.Label(cup_row, text="手機 App 要先斷開，水杯連著別的裝置時找不到", foreground="#555").pack(side="left", padx=4)
+        src_row = ttk.Frame(fw)
+        src_row.pack(fill="x", padx=6, pady=4)
+        self.fw_btn_release = ttk.Button(src_row, text="下載 GitHub 最新版並燒錄", command=self.flash_release)
+        self.fw_btn_release.pack(side="left", padx=(0, 6))
+        self.fw_btn_file = ttk.Button(src_row, text="選擇檔案燒錄（Actions 的 zip 或資料夾）…", command=self.flash_file)
+        self.fw_btn_file.pack(side="left", padx=6)
+        self.fw_btn_build = ttk.Button(src_row, text="燒錄本機 build/", command=self.flash_build)
+        self.fw_btn_build.pack(side="left", padx=6)
+        prog_row = ttk.Frame(fw)
+        prog_row.pack(fill="x", padx=6, pady=(2, 6))
+        self.ota_pct = tk.DoubleVar(value=0)
+        ttk.Progressbar(prog_row, variable=self.ota_pct, maximum=100, length=320).pack(side="left")
+        self.ota_status = tk.StringVar(value="")
+        ttk.Label(prog_row, textvariable=self.ota_status).pack(side="left", padx=8)
 
         logf = ttk.LabelFrame(self.root, text="紀錄")
         logf.pack(fill="both", expand=True, **pad)
@@ -433,8 +463,12 @@ class App:
         connected = self.link is not None and not self.busy
         for b in (self.empty_btn, self.full_btn, self.write_btn, self.reset_btn):
             b.state(["!disabled"] if connected else ["disabled"])
+        ble = self.fw_mode.get() == "ble"
+        target_ok = bool(self.cup_map.get(self.cup_var.get())) if ble else bool(self.port_var.get())
         for b in (self.fw_btn_release, self.fw_btn_file, self.fw_btn_build):
-            b.state(["!disabled"] if not self.busy and self.port_var.get() else ["disabled"])
+            b.state(["!disabled"] if not self.busy and target_ok else ["disabled"])
+        self.scan_btn.state(["!disabled"] if not self.busy and ble else ["disabled"])
+        self.cup_box.state(["readonly"] if not self.busy and ble else ["disabled"])
         self.conn_btn.state(["disabled"] if self.busy else ["!disabled"])
         self.update_btn.state(["disabled"] if self.busy else ["!disabled"])
         self.conn_btn.configure(text="中斷連線" if self.link else "連線")
@@ -694,6 +728,9 @@ class App:
         self._start_flash(lambda tmp: build)
 
     def _start_flash(self, get_folder):
+        if self.fw_mode.get() == "ble":
+            self._start_flash_ble(get_folder)
+            return
         try:
             port = self.selected_port()
         except CupError as e:
@@ -721,6 +758,107 @@ class App:
     def _reconnect_after_flash(self):
         self.refresh_ports()
         self.toggle_connect()
+
+    # ---------------- 藍牙更新韌體（tools/ble_ota.py，韌體 0.7.0 起） ----------------
+    def _on_mode(self):
+        self._update_buttons()
+        if self.fw_mode.get() == "ble" and not self.cup_map and not self.busy:
+            self.scan_cups()   # 第一次切到藍牙就自動掃一次
+
+    def ask_main(self, title: str, msg: str) -> bool:
+        """背景執行緒問使用者 是／否（對話框要在主執行緒開）"""
+        done = threading.Event()
+        ans = {}
+
+        def ask():
+            ans["v"] = messagebox.askyesno(title, msg)
+            done.set()
+        self.ui(ask)
+        done.wait()
+        return ans["v"]
+
+    def scan_cups(self):
+        self.background(self._scan_cups)
+
+    def _scan_cups(self):
+        ble_ota = _import_ble_ota()
+        self.log("[藍牙] 掃描附近的水杯（6 秒）…")
+        self.ui(self.ota_status.set, "掃描中 …")
+        cups = asyncio.run(ble_ota.scan_cups(6))
+        self.ui(self._on_cups, cups)
+
+    def _on_cups(self, cups: list[tuple[str, str, int]]):
+        self.cup_map = {}
+        for name, addr, rssi in cups:
+            label = f"{name}　訊號 {rssi} dBm"
+            if label in self.cup_map:
+                label += f"　[{addr[-5:]}]"
+            self.cup_map[label] = addr
+        self.cup_box["values"] = list(self.cup_map)
+        self.cup_var.set(next(iter(self.cup_map), ""))
+        if cups:
+            self.ota_status.set(f"找到 {len(cups)} 個水杯")
+            self.log(f"[藍牙] 找到 {len(cups)} 個水杯：{', '.join(n for n, _, _ in cups)}")
+        else:
+            self.ota_status.set("找不到水杯")
+            self.log("[藍牙] 找不到水杯：水杯有開機嗎？手機 App 連著的話要先斷開")
+        self._update_buttons()
+
+    def _start_flash_ble(self, get_folder):
+        label = self.cup_var.get()
+        address = self.cup_map.get(label)
+        if not address:
+            messagebox.showerror("智慧水杯", "先按「掃描水杯」，選一個水杯")
+            return
+        # 更新完新韌體要試用 15 秒，這段期間打開序列埠可能讓板子重開機、被當成失敗而退回舊版：先斷開
+        if self.link:
+            self._disconnected("藍牙更新前先中斷 USB 連線")
+        self.background(self._flash_ble, address, label.split("　")[0], get_folder)
+
+    def _flash_ble(self, address: str, name: str, get_folder):
+        ble_ota = _import_ble_ota()
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = get_folder(Path(tmp))
+            try:
+                data = ble_ota.find_bin(folder).read_bytes()
+                new_ver = ble_ota.check_image(data)
+                ble_ota.check_ota_capable(new_ver)
+            except ble_ota.OtaError as e:
+                raise CupError(str(e))
+        self.log(f"[藍牙] 韌體 {new_ver}（{len(data) // 1024} KB）→ {name}")
+        self.ui(self._ota_progress, 0, len(data), 0.0)
+
+        def confirm(cur: str, new: str, bat: int) -> bool:
+            battery = "未知（只插 USB？）" if bat == 0xFF else f"{bat}%"
+            return self.ask_main("智慧水杯", f"用藍牙把 {name} 從 {cur} 更新成 {new}？\n\n電量 {battery}\n"
+                                            "傳送約 30 秒～1 分鐘，期間水杯不要離開電腦旁邊。\n"
+                                            "會保留校正值和還沒送給 App 的喝水事件；中途斷線舊韌體也不受影響。")
+
+        def progress(acked: int, size: int, rate: float):
+            self.ui(self._ota_progress, acked, size, rate)
+
+        try:
+            ver, rebooted_at = asyncio.run(ble_ota.update(data, address=address, confirm=confirm,
+                                                          on_progress=progress, log=self.log))
+        except ble_ota.OtaError as e:
+            if str(e) == "已取消":
+                self.log("[藍牙] 已取消")
+                self.ui(self.ota_status.set, "已取消")
+                return
+            self.ui(self.ota_status.set, "更新失敗（舊韌體不受影響）")
+            raise CupError(str(e))
+        # 新韌體試用中：等它確認成功再放開按鈕（這段期間打開序列埠可能讓它退回舊版）
+        wait_until = rebooted_at + ble_ota.CONFIRM_S + 5
+        while time.monotonic() < wait_until:
+            self.ui(self.ota_status.set, f"新韌體 {ver} 試用中，{wait_until - time.monotonic():.0f} 秒後確認 …")
+            time.sleep(1)
+        self.ui(self.ota_status.set, f"✓ 已更新成 {ver}")
+        self.log(f"[藍牙] 更新完成：{name} 現在是 {ver}")
+        self.ui(messagebox.showinfo, "智慧水杯", f"更新完成：{name} 現在是韌體 {ver}。")
+
+    def _ota_progress(self, acked: int, size: int, rate: float):
+        self.ota_pct.set(acked * 100 / size if size else 0)
+        self.ota_status.set(f"{acked * 100 // max(size, 1)}%　{acked // 1024}／{size // 1024} KB　{rate:.1f} KB/s")
 
     # ---------------- 工具自我更新（cup_updater.py） ----------------
     def _cleanup_old_version(self):
@@ -821,6 +959,25 @@ class App:
         self.root.destroy()
 
 
+def _import_ble_ota():
+    """藍牙更新要 bleak；沒裝時給中文錯誤（用 Python 跑、沒裝 requirements 時）"""
+    import importlib
+    try:
+        importlib.import_module("bleak")
+        import ble_ota
+    except ImportError as e:
+        raise CupError(f"沒有藍牙套件（{e}）：pip install -r tools/requirements-cup-tool.txt")
+    return ble_ota
+
+
+def _ble_backend_module() -> str:
+    if sys.platform == "darwin":
+        return "bleak.backends.corebluetooth.client"
+    if sys.platform == "win32":
+        return "bleak.backends.winrt.client"
+    return "bleak.backends.bluezdbus.client"
+
+
 def self_test() -> int:
     """打包後（PyInstaller）檢查：esptool 的燒錄 stub 有包進去、介面建得起來。CI 也會跑"""
     import esptool
@@ -832,12 +989,21 @@ def self_test() -> int:
         print("打包後讀不到 VERSION（PyInstaller 要加 --add-data VERSION:.），自動更新會失效")
         return 1
     updater.asset_name(sys.platform)   # 這個平台要有對應的 Release 檔名
+    # 藍牙更新：bleak 和這個平台的 backend 要包進去（PyInstaller 漏掉時要到使用者按下去才會發現）
+    import importlib
+    try:
+        import ble_ota
+        importlib.import_module(_ble_backend_module())
+    except Exception as e:
+        print(f"藍牙套件沒有包進去：{e!r}")
+        return 1
     root = tk.Tk()
     root.withdraw()
     App(root, auto_update_check=False)
     root.update()
     root.destroy()
-    print(f"self-test OK：工具 {TOOL_VERSION}、esptool {esptool.__version__}、序列埠 {len(list_ports())} 個")
+    print(f"self-test OK：工具 {TOOL_VERSION}、esptool {esptool.__version__}、藍牙（bleak，{_ble_backend_module()}）、"
+          f"藍牙更新最低韌體 {'.'.join(map(str, ble_ota.MIN_OTA_VERSION))}、序列埠 {len(list_ports())} 個")
     return 0
 
 
