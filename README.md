@@ -2,7 +2,9 @@
 
 智慧水杯韌體。用貼在保護套內壁的銅膠帶電極，隔著玻璃杯量測水位。
 
-開機時自動檢查每個模組的接線，接著每 100 ms 量一次水位和姿態，透過 **BLE** 推送給手機 App [smart_cup_app](https://github.com/alianlbj23/smart_cup_app)，序列埠也會每 0.5 秒印一行數值。韌體自己偵測**喝水／加水**，存進 flash，App 沒連著時也不會漏（見[第 5 節](#喝水加水事件0x07)）。杯子靜止 30 秒就進入**休眠**省電（藍牙保持連線），拿起杯子就會醒來（見[第 6 節](#6-休眠)）。
+開機時自動檢查每個模組的接線，接著每 100 ms 量一次水位和姿態，透過 **BLE** 推送給手機 App [smart_cup_app](https://github.com/alianlbj23/smart_cup_app)，序列埠也會每 0.5 秒印一行數值。韌體自己偵測**喝水／加水**，存進 flash，App 沒連著時也不會漏（見[第 5 節](#喝水加水事件0x07)）。杯子靜止 30 秒就進入**休眠**省電（藍牙保持連線），拿起杯子就會醒來（見[第 6 節](#6-休眠)）。杯身的 **RGB LED** 顯示充電、充飽、低電量和喝水進度落後（見[第 7 節](#7-rgb-led-燈號091-起)）。
+
+**給 App 開發的完整 BLE 協定在 [BLE_PROTOCOL.md](BLE_PROTOCOL.md)**（本文第 5 節是韌體端的說明）。
 
 | 項目 | 內容 |
 |---|---|
@@ -10,6 +12,8 @@
 | 電容感測 | MPR121（HW-017 模組），I2C `0x5A` |
 | IMU | MPU-9250 / MPU-6500，I2C `0x68` |
 | 電池 | 702030 鋰電池，焊在 XIAO 背面 BAT+／BAT− |
+| 燈號 | RGB LED（共陰極），接 D8／D9／D10 |
+| 插電偵測 | VBUS 分壓到 D3（0.9.3 起，要自己焊，見接線表） |
 | 開發環境 | ESP-IDF **v6.1** |
 
 ---
@@ -53,7 +57,9 @@
 | D1（GPIO1） | IMU INT | 高電位有效；休眠時 IMU 偵測到晃動會拉高 D1，把水杯叫醒 |
 | D2（GPIO2） | MPR121 IRQ | 低電位有效、開汲極（程式會開內部上拉） |
 | D0（GPIO0） | 電池分壓中點 | BAT+ → 200kΩ → D0 → 200kΩ → GND，讀值 ×2 = 電池電壓 |
-| 背面 BAT+／BAT− | 電池紅線／黑線 | 焊之前用三用電表確認正負極 |
+| 背面 BAT+／BAT− | 電池紅線／黑線 | 焊之前用三用電表確認正負極。**焊牢、電線要固定**：接觸不良會在晃動時整個斷電（2026-12-09 遇過，重開機原因 `POWERON`） |
+| D8（GPIO19）／D9（GPIO20）／D10（GPIO18） | RGB LED 的 R／G／B | 0.9.1 起，LEDC PWM（[main/led_status.c](main/led_status.c)） |
+| D3（GPIO21） | 插電偵測分壓中點 | 0.9.3 起：**VBUS → 10kΩ → D3 → 20kΩ（兩顆 10kΩ 串聯）→ GND**。插電時 D3 約 3.3 V、只用電池時 0 V。XIAO 的 VBUS（板子印 VBUS，USB 的 5V）原本沒接到 ESP32，不焊這組 ESP32 就不知道有沒有插充電頭。**不能只用兩顆 10kΩ**（D3 只有 2.5 V，卡在 ESP32 高電位門檻 2.475 V 邊緣） |
 
 | MPR121 電極 | 銅膠帶 | 位置 |
 |---|---|---|
@@ -408,25 +414,46 @@ idf.py -p /dev/ttyACM0 flash monitor
 | `…0003` Data Notify | 杯 → App，Notify | 9 bytes：type(1) + value(uint32 LE) + 時間戳(uint32 LE) |
 | `…0004` ACK | App → 杯，Write | 1 byte `[0x01]` = 收到（只計數）；3 bytes `[0x07, seq 低 8 bits, seq 高 3 bits]` = 確認一筆 DRINK_EVENT，韌體收到才從 flash 刪除 |
 | `…0005` Device Status | 杯 → App，Read/Notify | 11 bytes，見下方「Device Status」。韌體 0.4.0～0.8.x 是 10 bytes、0.4.0 以前 4 bytes |
+| `…0006` 喝水目標 | App ↔ 杯，Read/Write | 0.9.1 起。4 bytes：每日目標 mL（uint16 LE）＋杯子容量 mL（uint16 LE），存 flash。0.9.2 起每日目標 `0` = 清除目標（不提醒）。格式、錯誤碼見 [BLE_PROTOCOL.md §3.2](BLE_PROTOCOL.md) |
 
 **Device Status（11 bytes，Read 和 Notify 相同）**：
 
 | Byte | 內容 |
 |---|---|
 | 0 | 電量 %，`0xFF` = 未知（沒接電池） |
-| 1..3 | 韌體版本 major、minor、patch（目前 **0.9.0**） |
+| 1..3 | 韌體版本 major、minor、patch（目前 **0.9.3**） |
 | 4..9 | 杯子的 BLE 位址 6 bytes，**顯示順序**（最高位元組在前）。例：位址 `58:E6:C5:12:E0:CE` → `58 E6 C5 12 E0 CE`（韌體 0.4.0 新增） |
 | 10 | 旗標（韌體 0.9.0 新增）：bit 0 `charging`（1 = 充電中）、bit 1 `charging_known`（1 = bit 0 可信；0 = 未知，App 不顯示充電圖示）、其他 bit 保留為 0。也就是 `0x03` 充電中、`0x02` 沒在充電、`0x00` 未知 |
 
-**充電狀態（byte 10）怎麼判斷**（[main/cup_state.c](main/cup_state.c) 的 `cup_charge_update`，有單元測試）：
+**充電狀態（byte 10）怎麼判斷**：
 
-- XIAO ESP32-C6 的充電晶片（SGM40567-4.2，固定 120 mA）的狀態腳只接到紅色 LED，**ESP32 讀不到硬體充電訊號**。所以：
-  - **USB 接著電腦**（USB Serial/JTAG 有主機）→ 一定有 5 V → 直接判定充電中（也涵蓋「充滿了還插著」）。
-  - **接一般充電器**（沒有主機訊號）→ 看電池電壓：2 分鐘內比最低點上升 ≥ 15 mV、連續 2 次 → 充電中；比最高點下降 ≥ 15 mV、連續 2 次 → 沒在充電；狀態有遲滯（充電中只有看到下降才取消，沒在充電只有看到上升才改）。剛開機資料還不滿 2 分鐘 → 未知；滿 2 分鐘沒有升降：≥ 4150 mV 判定充電中（充滿還插著）、否則沒在充電。沒接電池（< 2.5 V）→ 未知。門檻都在 `cup_state.c` 開頭（`CHG_*`），要依實測調整。
-- 電池每 10 秒（醒著）／30 秒（休眠中，0.9.0 起從 60 秒縮短）量一次；**充電狀態或電量一變就馬上 Notify Device Status**。USB 接上或拔掉電腦時不等週期、馬上重量。
-- **延遲**：USB 接電腦 → 立刻（實測開機時 `[電池] 充電狀態：未知 → 充電中（3544 mV，USB 接著電腦）`）。接一般充電器、拔掉 → 照設計醒著約 10～20 秒、休眠中約 30～60 秒（連續 2 次量測）；**一般充電器的實際延遲還沒量**，2026-12-09 只看到不接電腦時回報過充電中（3478 mV、電量 9%）。
-- 充電中電池電壓被充電電流墊高，電量 %（byte 0）會比實際高一些；拔掉後會掉回來。
-- 序列埠會印 `[電池] 充電狀態：沒在充電 → 充電中（… mV）`；校正工具的 `PING` 回覆 `@PONG … bat=<mV> chg=<0 未知／1 沒在充電／2 充電中>`，可以用來記錄實測數據。
+XIAO ESP32-C6 的充電晶片（SGM40567，固定約 120 mA）的狀態腳只接到板子上的紅色小 LED，VBUS 也沒接到 ESP32（查過 KiCad 電路圖），**ESP32 原本讀不到硬體的插電／充電訊號**。依序用：
+
+1. **D3 插電偵測（0.9.3 起，要焊接線表的分壓電阻）**：D3 高電位 = 插著電 → `0x03`；低電位 → `0x02`。插拔後 1 秒內反映（主迴圈每 100／250 ms 看一次 D3，變了馬上重量電池、Notify）。插著充飽也是 `0x03`（LED 改亮綠燈）。
+   - 沒焊的杯子 D3 被內部下拉一直是低，分不出「沒插電」和「沒焊線」→ **看過一次 D3 高電位才認定有焊線**，存 NVS（`chg`／`vbus`），之後才拿 D3 當準。同一份韌體兩種杯子都能用。序列埠會印 `[電池] 插電偵測（D3）：有焊線，現在 有插電`。
+2. **USB 接著電腦**（USB Serial/JTAG 收得到 SOF）→ `0x03`。拔掉 → 先回 `0x00`，再照下面推測。
+3. **沒焊 D3 時：用電池電壓推測**（[main/cup_state.c](main/cup_state.c) 的 `cup_charge_update`，0.9.1 起改寫，有單元測試）。**沒把握就回 `0x00`（未知）**——錯報「充電中」比漏報嚴重（0.9.0 沒插線也回報充電中，就是這個問題）：
+   - 看最近 10 分鐘，切成三段，每段取**中位數**（單筆雜訊、瞬間負載不影響）。只拿**同一種負載**（都是活動中、或都是休眠中）的紀錄比，剛進休眠 5 分鐘內的不算（電池從活動的負載慢慢回升，看起來像在充電）。
+   - **充電中**：後段 − 中段 ≥ 6 mV、中段 − 前段 ≥ 6 mV，兩段升幅差不多（小的 ≥ 大的 40%），連續 2 分鐘成立。已經是充電中：後段 − 前段 ≥ 4 mV 就維持。
+   - **沒在充電**：掉 ≥ 20 mV（三段之間，或最新 3 筆中位數比再前面 6 筆），或 10 分鐘升不到 3 mV 而且 < 4050 mV（這個電壓以下充電 IC 是定電流充，一定會升）。
+   - 其他 → 未知。拿掉了 0.9.0「開機電壓高就當充電中」的規則。門檻都在 `cup_state.c` 開頭的 `CHG_*`。
+- 電池每 10 秒（醒著）／30 秒（休眠中）量一次；**充電狀態或電量一變就馬上 Notify Device Status**。
+
+**實測（2026-12-09，同一個杯子，電池約 3.7～3.98 V）**：
+
+| 情況 | byte 10 |
+|---|---|
+| 沒插線（15:34～15:58、17:10～17:27，活動中負載電壓在 3716～3772 mV 之間跳） | 全程 `0x00`／`0x02`，**沒有出現過 `0x03`** |
+| 接電腦 USB | 立刻 `0x03` |
+| 0.9.2 接 40W 充電頭 12 分鐘（電壓 3942 → 3982 mV，約 3.3 mV／分） | 一直 `0x00`：這段時間水杯休眠／活動切換好幾次，同一種負載的紀錄湊不滿 10 分鐘。**沒焊 D3 的杯子插充電頭可能一直顯示未知** |
+| 拔掉充電頭 | 約 1 分鐘變 `0x02`（電壓掉約 40 mV） |
+| 0.9.3＋D3 分壓，插拔充電頭／電腦 5 次 | 每次 1 秒內 `0x03`／`0x02`，藍牙沒斷 |
+
+> 原本計畫的「拔電 1 小時 → 牆插 30 分鐘 → 拔掉 15 分鐘」完整量測沒做完（改成焊 D3 直接偵測）。用 [tools/bat_log.py](tools/bat_log.py) 記錄電壓、[test/host/replay_charge.c](test/host/replay_charge.c) 把紀錄重新餵給判斷程式，可以再調 `CHG_*`。
+
+**電量 %（byte 0，0.9.1 起平滑過）**：0.9.0 插拔時電量會跳 10% 以上（實測插著 52%、拔掉變 38%），因為插著電時系統改由 USB 供電、電池沒負載又被充電電流墊高約 80 mV。0.9.1 起：取最近 6 筆去掉最高最低再平均；判斷為充電中時扣掉 80 mV（`BATT_CHG_OFFSET_MV`，4100～4200 mV 之間漸減到 0）；充電中只升不降、沒在充電時只降不升，每分鐘最多變 1%。
+
+- 序列埠會印 `[電池] 充電狀態：沒在充電 → 充電中（… mV）`；校正工具的 `PING` 回覆 `@PONG … bat=<mV> chg=<0 未知／1 沒在充電／2 充電中> rst=<這次開機原因> up=<開機秒數>`。
 
 - 舊 App 只讀前 4 bytes（或前 10 bytes），不受影響。App 讀到長度 ≥ 11 才看 byte 10；長度 < 11 當成充電狀態未知。App 讀到長度 ≥ 10 時，把後 6 bytes 組成大寫、冒號分隔的字串當 `cup_hardware_id`（iOS 拿不到 BLE 位址，只能靠這個）；長度 < 10 時用手機平台給的 remoteId。
 - 位址來源是 NimBLE 的 `ble_hs_id_copy_addr`（它給的是最低位元組在前，韌體會反過來），和廣播名稱 `SmartCup-XXXX` 的 XXXX、序列埠 `[BLE] 開始廣播：…（位址 …）` 印的是同一個位址。
@@ -654,18 +681,52 @@ BLE 的連線間隔在 [main/ble_gatt_svr.c](main/ble_gatt_svr.c) 的 `k_conn_fa
 
 ---
 
-## 7. 專案結構
+## 7. RGB LED 燈號（0.9.1 起）
+
+程式在 [main/led_status.c](main/led_status.c)（LEDC PWM、硬體漸變，`led_status_set` 不會卡住主程式）和 [main/main.c](main/main.c) 的 `led_policy`。每次燈號改變，序列埠會印 `LED_RULE: <原因> → <燈號>`。
+
+| 優先 | 情況 | 燈號 |
+|---|---|---|
+| 1 | 充電中 | 藍色呼吸燈（約 3 秒一次，休眠中也亮） |
+| 1 | 充飽：充電中而且電池（平均）≥ 4150 mV | 綠燈恆亮 |
+| 2 | 電量 ≤ 10%、沒在充電 | **拿起杯子時**紅燈每秒閃 1 次、閃 5 秒 |
+| 3 | 喝水進度落後 | 每 5 分鐘黃燈閃 2 下（休眠中也閃），追上就停 |
+| 4 | 其他、休眠中 | 全暗（休眠中腳位收起來，不漏電） |
+
+**喝水進度**（台灣時間 UTC+8；[main/cup_state.c](main/cup_state.c) 的 `cup_hydro_*`，有單元測試）：
+- 每天 07:00 歸零。檢查點 11:00、15:00、19:00 要分別喝到每日目標的 1/3、2/3、全部；過了檢查點還不夠 → 落後，喝夠就解除。19:00～隔天 07:00 不提醒。
+- 每日目標和杯子容量由 App 寫 `…0006`（見 [BLE_PROTOCOL.md §3.2](BLE_PROTOCOL.md)）；沒寫過、或寫了目標 0（清除）、或還沒對時 → 不判斷。
+- 喝了幾 mL = 喝水事件的水位下降 % × 杯子容量。今天的累積存 NVS（`cupgoal`），重開機同一天接著算；對時前喝的，對時後算進今天。
+
+**可調參數**：
+- 顏色、閃法：[main/led_status.c](main/led_status.c) 開頭。**黃色 = 紅 100%＋綠 20%**（`LED_YELLOW_R_PCT`／`LED_YELLOW_G_PCT`，2026-12-09 實機挑的；原本的紅 40%＋綠 100% 看起來是綠色，因為綠色 LED 比紅色亮很多）。
+- 規則：[main/main.c](main/main.c) 的 `LED_LOW_BATT_PCT`、`LED_FULL_MV`、`LED_REMIND_EVERY_MS`、`LED_TZ_OFFSET_S`。
+- `LED_DEMO 1`：開機時把每種燈號跑一次；`FAST_TIME 1`：測試用，喝水檢查點 1 分鐘當 1 小時。
+
+## 8. 除錯指令（校正工具的指令通道）
+
+USB 序列埠直接打，或藍牙寫 `…0021`（回覆從同一個特徵值 Notify），見 [main/tool_cmd.c](main/tool_cmd.c)：
+
+| 指令 | 用途 |
+|---|---|
+| `BATLOG <序號>` | 讀電池紀錄（0.9.1 起，水杯存最近 720 筆，約 2 小時）。[tools/bat_log.py](tools/bat_log.py) 會一直讀、存成 CSV。這個指令不算「有人在用」，不會讓水杯一直醒著 |
+| `LED <OFF\|BLUE\|GREEN\|RED\|YELLOW> [紅% 綠%]` | 直接亮某個燈號（0.9.3 起）。`LED YELLOW 100 20` = 暫時改黃色比例再閃，用來挑顏色（不存 flash）。亮燈規則下一次改變時會蓋掉 |
+| `BOOTLOG` | 最近 8 次重開機的原因（0.9.3 起，[main/boot_log.c](main/boot_log.c)）：`BROWNOUT` 電壓太低、`POWERON` 完全斷電（或按 Reset）、`USB` 燒錄工具重設、`PANIC`／`*_WDT` 當機。還有重開機**前**最後一次的電池電壓、有沒有插電（`prev[...]`；完全斷電時是 `prev[-]`）。深度睡眠醒來不記 |
+
+## 9. 專案結構
 
 ```
-main/main.c          接線測試、即時量測迴圈、序列埠顯示、休眠（淺眠／深度睡眠）、MPR121／IMU／電池讀取
-main/cup_state.c/.h  水位換算與保持、姿態（俯仰／翻滾／傾斜、分類、移動判斷）、喝水／加水事件偵測、電量 %（純計算）
+main/main.c          接線測試、即時量測迴圈、序列埠顯示、休眠（淺眠／深度睡眠）、MPR121／IMU／電池讀取、D3 插電偵測、LED 亮燈規則、喝水進度
+main/cup_state.c/.h  水位換算與保持、姿態（俯仰／翻滾／傾斜、分類、移動判斷）、喝水／加水事件偵測、電量 %、充電推測、喝水進度、…0006 格式（純計算）
+main/led_status.c/.h RGB LED（LEDC PWM、呼吸／閃爍、休眠前收腳位）
+main/boot_log.c/.h   重開機原因紀錄（NVS）＋重開機前的狀態（RTC_NOINIT）
 main/drink_log.c/.h  喝水事件存 flash（NVS 環形佇列）、ACK、對時換算、補傳
 main/tool_cmd.c/.h   校正工具的指令（USB 序列埠 0.5.0 起、藍牙 0.8.0 起）；水位校正值存 NVS
 main/ble_ota.c/.h    藍牙更新韌體（0.7.0 起）：OTA Service、寫 flash 的 task、試用確認
 main/ota_proto.c/.h  藍牙更新的封包格式（純計算，有 host 單元測試）
 partitions.csv       分割表（0.7.0 起）：nvs、phy_init、otadata、ota_0、ota_1
 main/ble_gatt_svr.c/.h  BLE GATT Server（NimBLE）：廣播、對時、Data Notify、ACK、Device Status
-main/CMakeLists.txt  用到的 ESP-IDF 元件（esp_driver_i2c、esp_driver_gpio、esp_adc、esp_timer、bt、nvs_flash、esp_driver_usb_serial_jtag、esp_pm）
+main/CMakeLists.txt  用到的 ESP-IDF 元件（esp_driver_i2c、esp_driver_gpio、esp_driver_ledc、esp_adc、esp_timer、bt、nvs_flash、esp_driver_usb_serial_jtag、esp_pm）
 sdkconfig.defaults   主控台走 USB Serial/JTAG、4MB Flash、NimBLE、電源管理（自動淺眠）
 tools/read_levels.py 校正用：錄一段電極讀值並算平均
 tools/cup_tool.py    校正工具（視窗程式）：量空杯／滿杯、寫入校正值、燒錄韌體；套件見 tools/requirements-cup-tool.txt
@@ -674,7 +735,9 @@ tools/secret_guard.py  擋敏感資料：敏感檔名＋gitleaks（git hook 和 
 .githooks/           pre-commit、pre-push hook（呼叫 secret_guard.py）
 tools/ble_ota.py     用藍牙更新韌體（命令列；校正工具的「燒錄方式：藍牙」也用它），要 bleak
 tools/ble_check.py   用電腦模擬 App 測試 BLE（含 0x07 的 ACK；--no-ack 測重送）
-test/host/           cup_state.c 事件偵測、Device Status 內容的單元測試，在電腦上跑（sh test/host/run.sh）
+tools/bat_log.py     用藍牙一直讀電池紀錄（BATLOG）存 CSV，調充電判斷用
+BLE_PROTOCOL.md      給 App 開發的完整 BLE 協定
+test/host/           cup_state.c 事件偵測、Device Status、充電推測、喝水進度、…0006 的單元測試，在電腦上跑（sh test/host/run.sh）；replay_charge.c 把實機電池紀錄重新餵給充電判斷
 tools/ble_watch.py   休眠測試：印出 BLE 廣播出現／消失的時間軸
 docs/wiring.pdf      接線圖、電極尺寸、接線順序
 .github/workflows/secret-scan.yml  GitHub Actions：敏感資料掃描（整個 git 歷史）；main／PR 由 build.yml 呼叫，其他分支 push 時自己跑

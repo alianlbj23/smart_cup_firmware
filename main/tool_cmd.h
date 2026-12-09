@@ -52,3 +52,8 @@ void tool_cmd_ble_disconnected(void);
 
 // 最近一次的電池電壓（mV，-1 = 讀不到）和充電判斷（cup_charge_state_t），@PONG 的 bat=、chg= 會帶出來（0.9.0 起）
 void tool_cmd_set_battery(int bat_mv, uint8_t charge);
+
+// 電池紀錄（0.9.1 起）：每量一次電池就記一筆（RAM，最近 TOOL_BATLOG_N 筆，重開機清掉），
+// 「BATLOG <序號>」指令讀出來，用來看實機的電壓變化、調充電判斷的門檻。
+//   t_ms：drink_log_clock_ms()；bat_mv：-1 = 讀不到；usb_host：USB 接著電腦；doze：休眠中量的
+void tool_cmd_log_battery(uint32_t t_ms, int bat_mv, bool usb_host, bool doze, uint8_t charge);

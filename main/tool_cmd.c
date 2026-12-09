@@ -16,6 +16,9 @@
 #include "driver/usb_serial_jtag_vfs.h"
 
 #include "ble_gatt_svr.h"
+#include "drink_log.h"
+#include "led_status.h"
+#include "boot_log.h"
 
 /* ========================================================================== */
 /*  可調參數                                                                    */
@@ -27,6 +30,8 @@
 #define TOOL_FRESH_WAIT_MS      3000    // MEASURE 開始前最多等多久拿到新資料（休眠中要先醒來）
 #define TOOL_APPLY_WAIT_MS      2000    // 新校正值最多等多久讓主迴圈套用
 #define TOOL_LINE_MAX           64
+#define TOOL_BATLOG_N           720     // 電池紀錄幾筆（每筆 8 bytes）：休眠中 30 秒一筆 = 6 小時，活動中 10 秒一筆 = 2 小時
+#define TOOL_BATLOG_PER_LINE    7       // BATLOG 一次回幾筆（一行要放得進一個 Notify：MTU 185 時最多 182 bytes）
 #define TOOL_BLE_QUEUE_LEN      4       // 藍牙收到、還沒處理的指令（一次一個指令，校正工具等回覆才送下一個）
 #define TOOL_TASK_STACK         4096
 
@@ -55,6 +60,16 @@ static bool s_reply_ble;                // 正在處理藍牙來的指令：回�
 static bool s_usb_ok;                   // USB 序列埠驅動裝好了
 static QueueHandle_t s_ble_q;           // 藍牙（NimBLE host task）→ tool task 的指令
 static bool s_cal_from_nvs;             // 目前的校正值是 NVS 來的（不是預設值）
+
+// 電池紀錄：環狀，s_batlog_total = 總共記過幾筆（也是下一筆的序號），只有最近 TOOL_BATLOG_N 筆還在
+typedef struct {
+    uint32_t t_s;     // drink_log_clock_ms() / 1000
+    int16_t mv;       // 電池電壓，-1 = 讀不到
+    uint8_t flags;    // bit0 USB 接著電腦、bit1 休眠中、bit2-3 充電判斷（cup_charge_state_t）
+    uint8_t reserved;
+} batlog_t;
+static batlog_t s_batlog[TOOL_BATLOG_N];
+static uint32_t s_batlog_total;
 
 /* ========================================================================== */
 /*  小工具                                                                      */
@@ -298,6 +313,30 @@ static void cmd_cal_reset(void)
     reply_cal();
 }
 
+// LED <OFF|BLUE|GREEN|RED|YELLOW> [紅% 綠%]：測試燈號（亮燈規則下一次改變時會蓋掉）。
+// YELLOW 後面給比例 = 暫時改黃色的紅、綠比例再閃（不存 flash）
+static void cmd_led(const char *arg)
+{
+    static const struct { const char *name; led_pattern_t p; } k_map[] = {
+        { "OFF", LED_OFF }, { "BLUE", LED_BREATH_BLUE }, { "GREEN", LED_GREEN },
+        { "RED", LED_BLINK_RED }, { "YELLOW", LED_BLINK_YELLOW },
+    };
+    while (*arg == ' ') arg++;
+    for (size_t i = 0; i < sizeof(k_map) / sizeof(k_map[0]); i++) {
+        size_t n = strlen(k_map[i].name);
+        if (strncmp(arg, k_map[i].name, n) == 0 && (arg[n] == 0 || arg[n] == ' ')) {
+            int r, g;
+            if (k_map[i].p == LED_BLINK_YELLOW && sscanf(arg + n, "%d %d", &r, &g) == 2) {
+                led_status_set_yellow(r, g);
+            }
+            led_status_set(k_map[i].p);
+            reply("@OK LED %s", led_status_name(k_map[i].p));
+            return;
+        }
+    }
+    reply("@ERR 用法：LED OFF|BLUE|GREEN|RED|YELLOW [紅%% 綠%%]");
+}
+
 static void cmd_help(void)
 {
     flockfile(stdout);
@@ -307,9 +346,43 @@ static void cmd_help(void)
            "  CAL SET <空杯> <滿杯>  寫入新的校正值（存 flash、馬上生效）\n"
            "  CAL RESET            清掉 flash 的校正值，回到程式預設\n"
            "  MEASURE <毫秒>        量一段時間的電極平均（1000～30000）\n"
-           "  LIVE 1 / LIVE 0      每 0.5 秒送即時讀值 / 停止\n");
+           "  LIVE 1 / LIVE 0      每 0.5 秒送即時讀值 / 停止\n"
+           "  BATLOG <序號>        讀電池紀錄（從這個序號開始，一次最多 7 筆）\n"
+           "  BOOTLOG              看最近 8 次重開機的原因和當時的電池、插電狀態\n"
+           "  LED <OFF|BLUE|GREEN|RED|YELLOW> [紅%% 綠%%]  測試燈號；YELLOW 可暫時改紅綠比例\n");
     fflush(stdout);
     funlockfile(stdout);
+}
+
+// @BATLOG from=<第一筆的序號> next=<下次要的序號> now=<現在，秒> d=<秒>,<mV>,<旗標>;...
+// 要的序號太舊（已經被蓋掉）就從還在的最舊一筆開始；from == next 代表沒有新的
+static void cmd_batlog(uint32_t from)
+{
+    batlog_t rec[TOOL_BATLOG_PER_LINE];
+    portENTER_CRITICAL(&s_lock);
+    uint32_t total = s_batlog_total;
+    uint32_t oldest = total > TOOL_BATLOG_N ? total - TOOL_BATLOG_N : 0;
+    if (from < oldest || from > total) {
+        from = from > total ? total : oldest;
+    }
+    uint32_t n = total - from;
+    if (n > TOOL_BATLOG_PER_LINE) {
+        n = TOOL_BATLOG_PER_LINE;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        rec[i] = s_batlog[(from + i) % TOOL_BATLOG_N];
+    }
+    portEXIT_CRITICAL(&s_lock);
+
+    char d[TOOL_BATLOG_PER_LINE * 18 + 1];
+    size_t len = 0;
+    d[0] = '\0';
+    for (uint32_t i = 0; i < n && len < sizeof(d); i++) {
+        len += (size_t)snprintf(d + len, sizeof(d) - len, "%s%" PRIu32 ",%d,%u", i ? ";" : "", rec[i].t_s,
+                                (int)rec[i].mv, (unsigned)rec[i].flags);
+    }
+    reply("@BATLOG from=%" PRIu32 " next=%" PRIu32 " now=%" PRIu32 " d=%s", from, from + n,
+          drink_log_clock_ms() / 1000u, d);
 }
 
 static void handle_line(char *line, bool from_ble)
@@ -324,15 +397,21 @@ static void handle_line(char *line, bool from_ble)
     for (char *p = line; *p; p++) {
         if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 'a' + 'A');
     }
+    if (strncmp(line, "BATLOG", 6) == 0) {
+        // 讀電池紀錄不算「有人在用」：不讓水杯醒著，記錄時的耗電才和平常一樣
+        cmd_batlog((uint32_t)strtoul(line + 6, NULL, 10));
+        return;
+    }
     s_last_cmd_ms = now_ms();
     s_had_cmd = true;
 
     if (strcmp(line, "PING") == 0) {
         uint16_t e, f;
         cup_water_get_calibration(&e, &f);
-        reply("@PONG fw=%d.%d.%d name=%s empty=%u full=%u src=%s bat=%d chg=%u", CUP_FW_MAJOR, CUP_FW_MINOR,
-              CUP_FW_PATCH, ble_cup_name()[0] ? ble_cup_name() : "-", (unsigned)e, (unsigned)f,
-              s_cal_from_nvs ? "nvs" : "default", s_bat_mv, (unsigned)s_charge);
+        reply("@PONG fw=%d.%d.%d name=%s empty=%u full=%u src=%s bat=%d chg=%u rst=%s up=%" PRIu32, CUP_FW_MAJOR,
+              CUP_FW_MINOR, CUP_FW_PATCH, ble_cup_name()[0] ? ble_cup_name() : "-", (unsigned)e, (unsigned)f,
+              s_cal_from_nvs ? "nvs" : "default", s_bat_mv, (unsigned)s_charge, boot_log_this_reason(),
+              now_ms() / 1000);
     } else if (strcmp(line, "CAL?") == 0) {
         reply_cal();
     } else if (strncmp(line, "CAL SET", 7) == 0) {
@@ -341,6 +420,14 @@ static void handle_line(char *line, bool from_ble)
         cmd_cal_reset();
     } else if (strncmp(line, "MEASURE", 7) == 0) {
         cmd_measure((uint32_t)strtoul(line + 7, NULL, 10));
+    } else if (strcmp(line, "BOOTLOG") == 0) {
+        char b[160];
+        reply("@BOOTLOG n=%d（最新在前；prev = 重開機前最後一次量到的狀態，- = 完全斷電沒留下）", boot_log_count());
+        for (int i = 0; boot_log_format(i, b, sizeof(b)); i++) {
+            reply("@BOOT %s", b);
+        }
+    } else if (strncmp(line, "LED", 3) == 0 && (line[3] == ' ' || line[3] == 0)) {
+        cmd_led(line + 3);
     } else if (strcmp(line, "LIVE 1") == 0) {
         if (from_ble) s_live_ble = true; else s_live_usb = true;
         reply("@OK LIVE 1");
@@ -498,4 +585,18 @@ void tool_cmd_set_battery(int bat_mv, uint8_t charge)
 {
     s_bat_mv = bat_mv;
     s_charge = charge;
+}
+
+void tool_cmd_log_battery(uint32_t t_ms, int bat_mv, bool usb_host, bool doze, uint8_t charge)
+{
+    batlog_t r = {
+        .t_s = t_ms / 1000u,
+        .mv = (int16_t)(bat_mv < -1 ? -1 : (bat_mv > 32767 ? 32767 : bat_mv)),
+        .flags = (uint8_t)((usb_host ? 1u : 0u) | (doze ? 2u : 0u) | ((charge & 3u) << 2)),
+        .reserved = 0,
+    };
+    portENTER_CRITICAL(&s_lock);
+    s_batlog[s_batlog_total % TOOL_BATLOG_N] = r;
+    s_batlog_total++;
+    portEXIT_CRITICAL(&s_lock);
 }

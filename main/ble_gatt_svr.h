@@ -51,7 +51,7 @@
 
 #define CUP_FW_MAJOR 0
 #define CUP_FW_MINOR 9
-#define CUP_FW_PATCH 0
+#define CUP_FW_PATCH 3
 
 // App 訂閱 Data Notify 後等多久才補送目前狀態與未確認的事件（太早送，App 可能還沒準備好接收而漏掉）
 #define SUBSCRIBE_RESEND_MS 1500
@@ -88,6 +88,9 @@ bool ble_cup_take_event_ack(uint16_t *seq);
 
 // App 每寫一次 Time Sync 就加 1（主程式用來判斷「剛對時」）
 uint32_t ble_cup_time_sync_count(void);
+
+// 喝水目標（0.9.1 起，App 寫進 …0006、存 flash）：每日目標 ml、杯子容量 ml；App 還沒設定時兩個都是 0
+void ble_cup_goal(uint16_t *daily_ml, uint16_t *cup_ml);
 
 // 休眠（淺眠）時呼叫 true：連線中改用長連線間隔（約 0.5～1 秒）、沒連線時放慢廣播（1 秒），省電但連線不斷；
 // 醒來呼叫 false 恢復

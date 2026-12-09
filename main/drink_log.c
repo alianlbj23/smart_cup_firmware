@@ -82,6 +82,16 @@ uint32_t drink_log_clock_ms(void)
     return (uint32_t)(esp_rtc_get_time_us() / 1000);
 }
 
+bool drink_log_unix_now(uint32_t *unix_s)
+{
+    time_t now = time(NULL);
+    if (!s_time_valid || now < 1600000000) {   // 2020 年以前 = 沒對過時（重開機後系統時間從 0 開始）
+        return false;
+    }
+    *unix_s = (uint32_t)now;
+    return true;
+}
+
 static uint32_t clock_s(void)
 {
     return (uint32_t)(esp_rtc_get_time_us() / 1000000);

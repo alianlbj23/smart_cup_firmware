@@ -17,6 +17,7 @@
 #include "host/util/util.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
+#include "nvs.h"
 
 #include "ble_ota.h"
 #include "tool_cmd.h"
@@ -36,6 +37,7 @@ static const ble_uuid128_t k_time_uuid   = CUP_UUID(0x02);
 static const ble_uuid128_t k_data_uuid   = CUP_UUID(0x03);
 static const ble_uuid128_t k_ack_uuid    = CUP_UUID(0x04);
 static const ble_uuid128_t k_status_uuid = CUP_UUID(0x05);
+static const ble_uuid128_t k_goal_uuid = CUP_UUID(0x06);   // 喝水目標（0.9.1 起）
 // 藍牙校正（0.8.0 起）：獨立的 Service，指令和 USB 序列埠一樣（tool_cmd.c），App 不用
 static const ble_uuid128_t k_tool_svc_uuid = CUP_UUID(0x20);
 static const ble_uuid128_t k_tool_chr_uuid = CUP_UUID(0x21);
@@ -50,7 +52,7 @@ static const ble_uuid128_t k_tool_chr_uuid = CUP_UUID(0x21);
 #define FILL25_MAX    ((1u << 25) - 1)
 
 // access callback 用 arg 分辨是哪個 characteristic
-enum { CHR_TIME = 1, CHR_DATA, CHR_ACK, CHR_STATUS, CHR_TOOL };
+enum { CHR_TIME = 1, CHR_DATA, CHR_ACK, CHR_STATUS, CHR_TOOL, CHR_GOAL };
 
 /* ========================================================================== */
 /*  狀態                                                                        */
@@ -180,6 +182,51 @@ static void put_u32(uint8_t *p, uint32_t v)
 }
 
 /* ========================================================================== */
+/*  喝水目標（0.9.1 起）：App 從 server 拿到每日目標，連線後寫進 …0006，水杯存在 flash，                       */
+/*  沒再寫就一直用上次的值                                                       */
+/* ========================================================================== */
+#define GOAL_NVS_NS         "cupgoal"
+static volatile uint32_t s_goal;   // packed（見 cup_state.h）：低 16 bits = 每日目標 ml、高 16 bits = 杯子容量 ml；
+                                   // 0 = App 從沒寫過；每日目標 0、容量 ≠ 0 = 目標已清除
+
+static void goal_load(void)
+{
+    nvs_handle_t h;
+    uint32_t v = 0;
+    if (nvs_open(GOAL_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u32(h, "goal", &v) != ESP_OK) {
+            v = 0;
+        }
+        nvs_close(h);
+    }
+    s_goal = v;
+    if (cup_goal_daily_ml(v)) {
+        printf("[目標] 每日目標 %u ml、杯子容量 %u ml（flash）\n", (unsigned)cup_goal_daily_ml(v), (unsigned)cup_goal_cup_ml(v));
+    } else if (v) {
+        printf("[目標] 目標已清除（不做喝水提醒），杯子容量 %u ml（flash）\n", (unsigned)cup_goal_cup_ml(v));
+    } else {
+        printf("[目標] App 還沒設定喝水目標（不做喝水提醒）\n");
+    }
+}
+
+static void goal_save(uint32_t v)
+{
+    nvs_handle_t h;
+    if (nvs_open(GOAL_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u32(h, "goal", v);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+void ble_cup_goal(uint16_t *daily_ml, uint16_t *cup_ml)
+{
+    uint32_t v = s_goal;
+    *daily_ml = cup_goal_daily_ml(v);
+    *cup_ml = cup_goal_cup_ml(v);
+}
+
+/* ========================================================================== */
 /*  GATT                                                                        */
 /* ========================================================================== */
 static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
@@ -193,6 +240,11 @@ static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
             uint8_t st[CUP_STATUS_LEN];
             size_t st_len = status_fill(s_battery, st);
             return os_mbuf_append(ctxt->om, st, (uint16_t)st_len) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+        }
+        if (which == CHR_GOAL) {
+            uint8_t g[4];
+            cup_goal_encode(s_goal, g);   // 清除後 = 00 00 + 容量；從沒寫過 = 00 00 00 00
+            return os_mbuf_append(ctxt->om, g, sizeof(g)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         }
         return BLE_ATT_ERR_READ_NOT_PERMITTED;
     }
@@ -235,6 +287,32 @@ static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
                    tm_local.tm_year + 1900, tm_local.tm_mon + 1, tm_local.tm_mday,
                    tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec);
             s_time_sync_count++;   // 主迴圈看到計數變了，就幫對時前的事件換算時間
+            return 0;
+        }
+        if (which == CHR_GOAL) {
+            // 4 bytes：每日目標 ml（uint16 LE）+ 杯子容量 ml（uint16 LE）。每日目標 0 = 清除目標（0.9.2 起）。
+            // 錯誤碼（App 靠這個分辨）：長度不對 → 0x0D Invalid Attribute Value Length；
+            // 數值超出範圍 → 0x0E Unlikely Error（和 0.9.1 一樣；0.9.1 收到目標 0 也是回 0x0E）
+            uint32_t v = 0;
+            cup_goal_result_t r = cup_goal_decode(buf, len, &v);
+            if (r == CUP_GOAL_BAD_LEN) {
+                return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            }
+            uint16_t goal = (uint16_t)(buf[0] | (buf[1] << 8));
+            uint16_t cup = (uint16_t)(buf[2] | (buf[3] << 8));
+            if (r != CUP_GOAL_OK) {
+                printf("[目標] App 寫的值不合理（每日 %u ml、杯子 %u ml），不採用\n", (unsigned)goal, (unsigned)cup);
+                return BLE_ATT_ERR_UNLIKELY;
+            }
+            if (v != s_goal) {
+                s_goal = v;     // 主迴圈下一輪（≤ 250 ms）就會看到：清除 → 黃燈馬上停
+                goal_save(v);   // 只有變了才寫 flash（App 每次連線都會寫）
+                if (goal) {
+                    printf("[目標] App 設定：每日目標 %u ml、杯子容量 %u ml（已存 flash）\n", (unsigned)goal, (unsigned)cup);
+                } else {
+                    printf("[目標] App 清除目標（不做喝水提醒），杯子容量 %u ml（已存 flash）\n", (unsigned)cup);
+                }
+            }
             return 0;
         }
         if (which == CHR_ACK) {
@@ -288,6 +366,12 @@ static const struct ble_gatt_svc_def k_svcs[] = {
                 .arg = (void *)CHR_STATUS,
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
                 .val_handle = &s_status_handle,
+            },
+            {
+                .uuid = &k_goal_uuid.u,
+                .access_cb = chr_access,
+                .arg = (void *)CHR_GOAL,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
             },
             { 0 },
         },
@@ -501,6 +585,7 @@ esp_err_t ble_cup_init(void)
     if (s_evt_ack_q == NULL) {
         return ESP_ERR_NO_MEM;
     }
+    goal_load();
 
     esp_err_t err = nimble_port_init();
     if (err != ESP_OK) {

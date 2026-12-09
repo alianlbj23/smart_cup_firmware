@@ -164,40 +164,132 @@ uint8_t cup_battery_percent(int bat_mv);
 /* ========================================================================== */
 /*  充電狀態                                                                    */
 /* ========================================================================== */
-// 硬體上讀不到充電 IC 的狀態（NCHG 只接紅色 LED），也沒有偵測 USB 5 V 的腳位，只能推測：
+// 硬體上讀不到充電 IC 的狀態（SGM40567 的 CHRG 腳只接紅色 LED），VBUS 也沒有接到任何 ESP32 腳位
+// （對過 Seeed 原廠 KiCad 檔 XIAO_ESP32_C6_v1.0_SCH&PCB_260114），只能推測。原則：沒把握就回報「未知」，
+// 寧可漏報充電中，也不要沒插線卻顯示充電中（0.9.1 起）：
 //   usb_host = true（USB 接在電腦上、有 USB 主機）→ 一定有 5 V → 充電中（包含已經充飽還插著）
-//   其他情況看電池電壓在最近一段時間（CHG_WINDOW_MS，預設 2 分鐘）的變化：
-//     插上充電器 → 電壓往上跳（充電電流 × 內阻，約 30～50 mV）然後慢慢上升 → 充電中
-//     拔掉       → 電壓往下掉                                                → 沒在充電
-//   規則和門檻見 cup_state.c「充電狀態」的說明（門檻要上硬體再調）。
+//   其他情況看最近 CHG_WINDOW_MS（預設 10 分鐘）的電池電壓，切成前／中／後三段，各取中位數（不怕單筆跳動）：
+//     三段一段比一段高、每段都高 CHG_SEG_RISE_MV 以上，而且持續 CHG_CONFIRM_MS → 充電中
+//     （一次跳動，例如負載變小、從活動進休眠，只會讓其中一段變高，不會兩段都高）
+//     最新幾筆比前面掉了 CHG_DROP_MV 以上，或三段整體掉了 CHG_DROP_MV 以上 → 沒在充電
+//     （插著充電時杯子的電由 USB 供應，電池不帶負載，不會往下掉）
+//     電壓低於 CHG_CC_MAX_MV 而且 10 分鐘幾乎沒升 → 沒在充電（充電 IC 在這個電壓是 120 mA 定電流充，一定會升）
+//     其他（電壓高而且平平的：可能充飽了還插著，也可能剛充飽拔掉）→ 未知
+//   規則和門檻見 cup_state.c「充電狀態」的說明。
 typedef enum {
-    CUP_CHARGE_UNKNOWN = 0,   // 還看不出來（剛開機資料不夠、沒接電池）
+    CUP_CHARGE_UNKNOWN = 0,   // 看不出來（剛開機資料不夠、沒接電池、電壓高而且平平的）
     CUP_CHARGE_NO      = 1,   // 沒在充電
-    CUP_CHARGE_YES     = 2,   // 充電中（或充飽了還插著）
+    CUP_CHARGE_YES     = 2,   // 充電中（USB 接電腦時也包含充飽了還插著）
 } cup_charge_state_t;
 
 // 最近的電壓紀錄（固定大小，不用 malloc）。呼叫端自己保存；全部填 0 = 剛開始（和 cup_charge_init 一樣）。
-#define CUP_CHARGE_HIST_N   24
+// 量得比預期密時會平均拿掉幾筆，留下的平均分布在整個窗裡
+#define CUP_CHARGE_HIST_N   40
 typedef struct {
     uint32_t t_ms[CUP_CHARGE_HIST_N];   // 量測時間（由舊到新）
     int16_t mv[CUP_CHARGE_HIST_N];      // 電池電壓（mV）
     uint8_t n;                          // 目前幾筆
     uint8_t state;                      // cup_charge_state_t
-    uint8_t yes_src;                    // 為什麼判斷成充電中（cup_state.c 的 CHG_SRC_*）
-    uint8_t rise_n;                     // 連續幾筆看到「上升」
-    uint8_t drop_n;                     // 連續幾筆看到「下降」
+    uint8_t usb;                        // 上一筆是 usb_host
+    uint8_t rising;                     // 「三段一段比一段高」從 rise_since_ms 起一直成立
+    uint8_t low_load;                   // 上一筆是休眠中量的
+    uint32_t rise_since_ms;
+    uint32_t load_since_ms;             // 負載模式（活動／休眠）最後一次改變的時間
+    uint32_t yes_ok_ms;                 // 最後一次確認「還在充電」的時間（資料不夠時，充電中最多保留 CHG_STALE_MS）
 } cup_charge_t;
 
 void cup_charge_init(cup_charge_t *st);
 
-// 每量到一次電池電壓就呼叫一次（活動中約 10 秒、休眠中約 60 秒一次，間隔不固定也可以），回傳目前的判斷。
+// 每量到一次電池電壓就呼叫一次（活動中約 10 秒、休眠中約 30 秒一次，間隔不固定也可以），回傳目前的判斷。
 //   bat_mv：電池電壓（mV）；< 2500 = 沒接電池 → UNKNOWN，紀錄清掉
 //   usb_host：USB 接在電腦上（有 USB 主機 = 一定有 5 V）
+//   low_load：休眠中量的（耗電小；和活動中比電壓會高一點，判斷「一路上升」時不能混在一起比）
 //   now_ms：量測時間，毫秒，uint32 繞回沒關係
-cup_charge_state_t cup_charge_update(cup_charge_t *st, int bat_mv, bool usb_host, uint32_t now_ms);
+cup_charge_state_t cup_charge_update(cup_charge_t *st, int bat_mv, bool usb_host, bool low_load, uint32_t now_ms);
 
 // 目前的判斷（不加新資料）
 cup_charge_state_t cup_charge_get(const cup_charge_t *st);
+
+// 判斷用的三段中位數（前、中、後，mV）；資料不夠判斷時回傳 false。給序列埠紀錄和測試看。
+// same_load = true：只看負載模式最後一次改變之後的紀錄（判斷「一路上升」用的）
+bool cup_charge_window(const cup_charge_t *st, uint32_t now_ms, bool same_load, int *m1, int *m2, int *m3);
+
+// 給 App 看的電量 %（0.9.1 起）：直接拿單筆電壓換算會跳來跳去（讀值會因為藍牙發射等瞬間負載上下跳約 50 mV；
+// 插著線時充電電流把電壓撐高、拔掉後負載把電壓拉低，插拔一下就差 10% 以上），所以：
+//   1. 用最近 CUP_BATT_AVG_N 筆去掉最高、最低再平均
+//   2. 充電中時扣掉充電造成的偏高（BATT_CHG_OFFSET_MV）
+//   3. 充電中只升不降、其他時候只降不升，每分鐘最多變 1%
+typedef struct {
+#define CUP_BATT_AVG_N 6
+    int16_t mv[CUP_BATT_AVG_N];
+    uint8_t n;          // 目前幾筆（最多 CUP_BATT_AVG_N）
+    uint8_t head;       // 下一筆寫在哪
+    uint8_t pct;        // 目前回報的電量
+    uint8_t valid;      // pct 有值了
+    uint32_t step_ms;   // 從這個時間開始累積「可以變動的額度」（每分鐘 1%）
+} cup_batt_pct_t;
+
+void cup_batt_pct_init(cup_batt_pct_t *st);
+
+// 每量到一次電池電壓呼叫一次，回傳要給 App 的電量 %（0xFF = 未知：沒接電池）。
+// charge：同一筆的 cup_charge_update 結果
+uint8_t cup_batt_pct_update(cup_batt_pct_t *st, int bat_mv, cup_charge_state_t charge, uint32_t now_ms);
+
+// 最近幾筆去掉最高、最低的平均電壓（mV，沒有補償充電偏高）；還沒有資料 → -1
+int cup_batt_avg_mv(const cup_batt_pct_t *st);
+
+/* ========================================================================== */
+/*  喝水進度（0.9.1 起，LED 提醒用）                                             */
+/* ========================================================================== */
+// 一天從當地 07:00 開始累積（07:00 歸零）。檢查點 11:00、15:00、19:00，累積量要分別達到每日目標的 1/3、2/3、全部：
+// 檢查點到了還沒達標 → 落後；之後喝到該檢查點要求的量就解除。19:00～隔天 07:00 不算落後（不亮黃燈）。
+#define CUP_HYDRO_DAY_START_H       7
+#define CUP_HYDRO_DAY_END_H         19
+
+typedef struct {
+    int32_t day_id;         // 目前累積的是哪一天（當地時間 − 7 小時的日數），-1 = 還不知道
+    uint32_t drunk_ml;      // 從 07:00 起累積喝了多少
+} cup_hydro_t;
+
+void cup_hydro_init(cup_hydro_t *st);
+
+// 當地時間（Unix 秒 + 時區）是不是在 07:00～19:00
+bool cup_hydro_in_day(uint32_t unix_s, int32_t tz_offset_s);
+
+// 喝了 ml（07:00 換日會先歸零）
+void cup_hydro_add_ml(cup_hydro_t *st, uint32_t unix_s, int32_t tz_offset_s, uint32_t ml);
+
+// 現在這個時間要求累積到多少（還沒到 11:00 = 0、11:00 起 1/3、15:00 起 2/3、19:00 起全部）
+uint32_t cup_hydro_required(uint32_t unix_s, int32_t tz_offset_s, uint16_t goal_ml);
+
+// 現在是否落後（要亮黃燈）：07:00～19:00 之間、過了檢查點、累積量不到要求。goal_ml = 0（App 沒設定）→ false。
+// deficit_ml 不是 NULL 時填還差多少
+bool cup_hydro_behind(cup_hydro_t *st, uint32_t unix_s, int32_t tz_offset_s, uint16_t goal_ml, int *deficit_ml);
+
+/* ========================================================================== */
+/*  喝水目標 …0006 的格式（0.9.1 起；0.9.2 起每日目標 0 = 清除目標）                */
+/* ========================================================================== */
+// 4 bytes：每日目標 ml（uint16 LE）+ 杯子容量 ml（uint16 LE）。
+// 水杯內部存成一個 uint32（packed）：低 16 bits = 每日目標、高 16 bits = 杯子容量。
+//   packed = 0                    → App 從沒寫過（Read 回 00 00 00 00）
+//   每日目標 = 0、杯子容量 ≠ 0     → 目標已清除（照護系統沒設定或取消目標）：不判斷落後、不亮黃燈
+#define CUP_GOAL_MIN_ML             100
+#define CUP_GOAL_MAX_ML             10000
+#define CUP_GOAL_CUP_MIN_ML         50
+#define CUP_GOAL_CUP_MAX_ML         3000
+
+typedef enum {
+    CUP_GOAL_OK = 0,
+    CUP_GOAL_BAD_LEN,       // 長度不是 4
+    CUP_GOAL_BAD_VALUE,     // 每日目標不是 0 也不在 100～10000，或杯子容量不在 50～3000
+} cup_goal_result_t;
+
+// App 寫入的 bytes → packed（只有 CUP_GOAL_OK 時才填 *packed）
+cup_goal_result_t cup_goal_decode(const uint8_t *buf, size_t len, uint32_t *packed);
+// packed → Read 回給 App 的 4 bytes
+void cup_goal_encode(uint32_t packed, uint8_t out[4]);
+static inline uint16_t cup_goal_daily_ml(uint32_t packed) { return (uint16_t)(packed & 0xFFFF); }
+static inline uint16_t cup_goal_cup_ml(uint32_t packed)   { return (uint16_t)(packed >> 16); }
 
 // 充電狀態 → Device Status 的旗標：UNKNOWN → 0、NO → CHARGING_KNOWN、YES → CHARGING | CHARGING_KNOWN
 uint8_t cup_charge_flags(cup_charge_state_t s);

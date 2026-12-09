@@ -31,5 +31,8 @@ void drink_log_add(const cup_event_t *ev);
 // dozing = true 時連線間隔較長，ACK 逾時放寬
 void drink_log_poll(bool dozing);
 
+// 現在的 Unix 秒（App 對時過才有；回傳 false = 不知道現在幾點）
+bool drink_log_unix_now(uint32_t *unix_s);
+
 // 還沒被 App 確認的事件筆數
 uint32_t drink_log_pending(void);

@@ -44,6 +44,8 @@
 #include "ble_gatt_svr.h"
 #include "drink_log.h"
 #include "tool_cmd.h"
+#include "led_status.h"
+#include "boot_log.h"
 #include "ble_ota.h"
 
 /* ========================================================================== */
@@ -82,6 +84,14 @@
 #define ATTITUDE_EVERY          2       // 每 200 ms 送一次 ATTITUDE（5 次/秒）
 #define PRINT_EVERY             5       // 每 500 ms 序列埠印一行
 #define WATER_EVERY             10      // 每 1 秒送一次 WATER、POSE（姿態改變時會立刻送 POSE）
+#define LED_DEMO                0       // 1 = 開機時跑一次 RGB LED 燈號測試（測試期間不套用下面的亮燈規則）；0 = 關掉
+// 亮燈規則（0.9.1 起，見 led_policy）
+#define LED_TZ_OFFSET_S         (8 * 3600)  // 時區：台灣 UTC+8（App 對時給的是 UTC）
+#define LED_LOW_BATT_PCT        10      // 電量 ≤ 這個 % 而且沒在充電 → 拿起杯子時閃紅燈 5 秒
+#define LED_FULL_MV             4150    // 充電中而且電池（平均）≥ 這個 → 充飽，綠燈恆亮
+#define LED_FULL_EXIT_MV        4100    // 充飽之後判斷變成「未知」（電壓平平的），電池還 ≥ 這個就維持綠燈
+#define LED_REMIND_EVERY_MS     (5u * 60u * 1000u)  // 喝水落後：每這麼久閃黃燈 2 下
+#define FAST_TIME               0       // 1 = 測試用：喝水檢查點的時間 1 分鐘 = 1 小時（從第一次對時起加速）
 #define BATTERY_EVERY           100     // 每 10 秒量一次電池
 #define LIVE_HEADER_EVERY       20      // 每 20 行重印一次欄位標題
 
@@ -845,6 +855,37 @@ static void test_imu_int(void)
     item_set(it, pass ? ST_PASS : ST_FAIL, "1 秒收到 %" PRIu32 " 次上升緣（設定 100 Hz，%d～%d 算通過）",
              count, IMU_INT_MIN, IMU_INT_MAX);
 
+    if (count < IMU_INT_MIN) {
+        // 診斷（0.9.1）：分辨是 IMU 沒產生資料、INT 腳沒出訊號，還是 D1 收不到
+        static const uint8_t k_regs[] = { MPU_REG_PWR_MGMT_1, MPU_REG_PWR_MGMT_2, MPU_REG_SMPLRT_DIV, MPU_REG_CONFIG,
+                                          MPU_REG_INT_PIN_CFG, MPU_REG_INT_ENABLE, MPU_REG_LP_ACCEL_ODR,
+                                          MPU_REG_MOT_DETECT_CTRL };
+        char regs[96];
+        size_t rl = 0;
+        for (size_t i = 0; i < sizeof(k_regs) && rl < sizeof(regs); i++) {
+            uint8_t v = 0xEE;
+            (void)reg_read(s_imu_dev, k_regs[i], &v, 1);
+            rl += (size_t)snprintf(regs + rl, sizeof(regs) - rl, " %02X=%02X", k_regs[i], v);
+        }
+        hint_add(it, "  診斷 暫存器:%s", regs);
+        // 開資料就緒中斷 200 ms：用 I2C 讀 INT_STATUS 看 IMU 有沒有產生資料，同時看 D1 的電位
+        (void)reg_write(s_imu_dev, MPU_REG_INT_PIN_CFG, 0x20);   // 閂鎖：INT 拉高直到讀 INT_STATUS，比較好量
+        (void)reg_write(s_imu_dev, MPU_REG_INT_ENABLE, 0x01);
+        int rdy = 0, d1_high = 0, d1_high_before = 0;
+        for (int i = 0; i < 50; i++) {
+            vTaskDelay(pdMS_TO_TICKS(4));
+            d1_high_before += gpio_get_level(PIN_IMU_INT);
+            uint8_t st = 0;
+            if (reg_read(s_imu_dev, MPU_REG_INT_STATUS, &st, 1) == ESP_OK && (st & 0x01)) {
+                rdy++;
+            }
+            d1_high += gpio_get_level(PIN_IMU_INT);
+        }
+        (void)reg_write(s_imu_dev, MPU_REG_INT_ENABLE, 0x00);
+        (void)reg_write(s_imu_dev, MPU_REG_INT_PIN_CFG, 0x00);
+        hint_add(it, "  診斷 200 ms：IMU 資料就緒 %d 次、讀狀態前 D1 高 %d/50、讀狀態後 D1 高 %d/50",
+                 rdy, d1_high_before, d1_high);
+    }
     if (count == 0) {
         hint_add(it, "→ 完全沒收到脈衝：檢查 IMU 的 INT ↔ XIAO D1(GPIO1) 這條線");
         hint_add(it, "  · 有沒有接、有沒有插到隔壁的 D0 或 D2");
@@ -1193,6 +1234,7 @@ static void enter_deep_sleep(void)
     printf("\n[休眠] 休眠中沒有 App 連線超過 %d 分鐘，進入深度睡眠（拿起杯子或 %d 分鐘後喚醒）\n",
            DEEP_SLEEP_AFTER_MS / 60000, SLEEP_TIMER_WAKE_S / 60);
     ble_cup_shutdown();
+    led_status_prepare_sleep();
     // MPR121 進入停止模式（約 3 µA）；醒來後開機流程會重新設定
     if (s_mpr_ready) {
         (void)reg_write(s_mpr_dev, MPR121_REG_ECR, MPR121_ECR_STOP);
@@ -1216,35 +1258,274 @@ static uint32_t uptime_ms(void)
 /* -------------------------------------------------------------------------- */
 // 充電判斷的電壓紀錄放 RTC 記憶體：深度睡眠醒來接著用（時間用 RTC 計時器，睡著時也在走）
 static RTC_DATA_ATTR cup_charge_t s_charge;
+static RTC_DATA_ATTR cup_batt_pct_t s_batt_pct;   // 給 App 的電量 %（平滑過、插拔不會跳）
 static cup_charge_state_t s_charge_last = CUP_CHARGE_UNKNOWN;
 static bool s_usb_host_last;
+static uint8_t s_batt_pct_last = 0xFF;   // 最近一次給 App 的電量 %（亮燈規則用）
+static bool s_dozing;   // 休眠中：耗電小，沒插線時電壓會比活動中高一點（充電判斷、電池紀錄要分開看）
+
+// ---- 插電偵測（0.9.3 起，要改硬體）：VBUS ── 10kΩ ──┬── D3 ── 20kΩ（兩顆 10kΩ 串聯）── GND ----
+// XIAO 的 VBUS（USB 5V）沒接到 ESP32，加這組分壓後 D3 插電時約 3 V（高）、只用電池時 0 V（低）。
+// 沒焊這組電阻的杯子 D3 被內部下拉一直是低，分不出「沒插電」和「沒焊線」→ 看過一次高電位才認定有焊線，
+// 存 flash（NVS "chg"/"vbus"），之後插電狀態就直接看 D3；沒看過就照舊用電壓變化推測。
+#define VBUS_SENSE_GPIO     GPIO_NUM_21     // D3
+static bool s_vbus_wired;      // 這顆杯子有焊插電偵測線（看過 D3 高電位）
+static bool s_vbus_last;       // 上次讀到的 D3
+
+static void vbus_sense_init(void)
+{
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << VBUS_SENSE_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,   // 沒焊線時不要浮動；有焊線時和 20kΩ 並聯，插電仍約 2.9 V
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io);
+    nvs_handle_t h;
+    uint8_t v = 0;
+    if (nvs_open("chg", NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, "vbus", &v);
+        nvs_close(h);
+    }
+    s_vbus_wired = (v == 1);
+    s_vbus_last = gpio_get_level(VBUS_SENSE_GPIO);
+    printf("[電池] 插電偵測（D3）：%s，現在 %s\n", s_vbus_wired ? "有焊線" : "還沒看過插電訊號（用電壓推測）",
+           s_vbus_last ? "有插電" : "沒插電");
+}
+
+static bool vbus_read(void)
+{
+    bool v = gpio_get_level(VBUS_SENSE_GPIO);
+    if (v && !s_vbus_wired) {
+        s_vbus_wired = true;
+        nvs_handle_t h;
+        if (nvs_open("chg", NVS_READWRITE, &h) == ESP_OK) {
+            nvs_set_u8(h, "vbus", 1);
+            nvs_commit(h);
+            nvs_close(h);
+        }
+        printf("[電池] D3 讀到插電訊號：這顆杯子有焊插電偵測線，之後插電狀態直接看 D3（已存 flash）\n");
+    }
+    s_vbus_last = v;
+    return v;
+}
 
 // 量一次電池、更新充電判斷，電量或充電狀態有變就馬上 Notify Device Status。回傳電池電壓（讀不到 -1）。
-// XIAO ESP32-C6 的充電晶片（SGM40567）狀態腳只接到紅色 LED，ESP32 讀不到；只能用「USB 接著電腦」和電壓變化推測
+// XIAO ESP32-C6 的充電晶片（SGM40567）狀態腳只接到紅色 LED，ESP32 讀不到。
+// 有焊 D3 插電偵測線 → 直接看 D3；沒有 → 用「USB 接著電腦」和電壓變化推測
 static int battery_update(void)
 {
     int pin_mv, bat_mv;
     bool ok = battery_read(&pin_mv, &bat_mv);
     bool usb_host = usb_serial_jtag_is_connected();
     s_usb_host_last = usb_host;
-    cup_charge_state_t chg = cup_charge_update(&s_charge, ok ? bat_mv : 0, usb_host, drink_log_clock_ms());
+    bool vbus = vbus_read();
+    boot_log_record(ok ? bat_mv : -1, vbus, usb_host);   // 開機後第一次：記重開機原因（只做一次）
+    boot_log_note(ok ? bat_mv : -1, vbus, usb_host);     // 目前狀態放 RTC 記憶體，下次重開機看得到
+    uint32_t now_ms = drink_log_clock_ms();
+    cup_charge_state_t chg = cup_charge_update(&s_charge, ok ? bat_mv : 0, usb_host || vbus, s_dozing, now_ms);
+    if (s_vbus_wired) {
+        chg = (vbus || usb_host) ? CUP_CHARGE_YES : CUP_CHARGE_NO;   // 插著（就算充飽）= 充電中；拔掉馬上 = 沒在充電
+    }
+    tool_cmd_log_battery(now_ms, ok ? bat_mv : -1, usb_host, s_dozing, (uint8_t)chg);
     if (chg != s_charge_last) {
         static const char *const k_words[] = { "未知", "沒在充電", "充電中" };
         printf("[電池] 充電狀態：%s → %s（%d mV%s）\n", k_words[s_charge_last], k_words[chg], ok ? bat_mv : -1,
                usb_host ? "，USB 接著電腦" : "");
         s_charge_last = chg;
     }
-    ble_cup_set_status(ok ? cup_battery_percent(bat_mv) : 0xFF, cup_charge_flags(chg));
+    s_batt_pct_last = cup_batt_pct_update(&s_batt_pct, ok ? bat_mv : 0, chg, now_ms);
+    ble_cup_set_status(s_batt_pct_last, cup_charge_flags(chg));
     tool_cmd_set_battery(ok ? bat_mv : -1, (uint8_t)chg);
     return ok ? bat_mv : -1;
 }
 
-// USB 接上或拔掉電腦：馬上重量一次（不等 10 秒／30 秒的週期），充電狀態才不會慢半拍
+// USB 接上或拔掉電腦、D3 插電訊號變了：馬上重量一次（不等 10 秒／30 秒的週期），充電狀態才不會慢半拍
 static void battery_check_usb(void)
 {
-    if (usb_serial_jtag_is_connected() != s_usb_host_last) {
+    if (usb_serial_jtag_is_connected() != s_usb_host_last || gpio_get_level(VBUS_SENSE_GPIO) != s_vbus_last) {
         battery_update();
     }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  喝水進度與亮燈規則（0.9.1 起）                                                */
+/* -------------------------------------------------------------------------- */
+static RTC_DATA_ATTR cup_hydro_t s_hydro = { -1, 0 };   // 今天（07:00 起）累積喝了多少
+#if LED_DEMO
+static volatile bool s_led_demo_running;
+#endif
+
+// 喝水進度用的「現在時間」：App 對時過才有。FAST_TIME = 1 時從第一次對時起 1 分鐘當 1 小時
+static bool hydro_now(uint32_t *unix_s)
+{
+    uint32_t real;
+    if (!drink_log_unix_now(&real)) {
+        return false;
+    }
+#if FAST_TIME
+    static uint32_t s_base;
+    if (s_base == 0) {
+        s_base = real;
+    }
+    *unix_s = s_base + (real - s_base) * 60u;
+#else
+    *unix_s = real;
+#endif
+    return true;
+}
+
+// 今天累積的喝水量存 flash（重開機後同一天接著算）
+#define HYDRO_NVS_NS    "cupgoal"
+static uint32_t s_hydro_pending_ml;   // 還沒對時（不知道是哪一天）時喝的，對時後算進今天
+
+static void hydro_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(HYDRO_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_i32(h, "day", s_hydro.day_id);
+        nvs_set_u32(h, "ml", s_hydro.drunk_ml);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static void hydro_load(void)
+{
+    cup_hydro_init(&s_hydro);
+    nvs_handle_t h;
+    if (nvs_open(HYDRO_NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        int32_t day = -1;
+        uint32_t ml = 0;
+        if (nvs_get_i32(h, "day", &day) == ESP_OK && nvs_get_u32(h, "ml", &ml) == ESP_OK) {
+            s_hydro.day_id = day;   // 對時後如果已經不是同一天，cup_hydro_* 會自動歸零
+            s_hydro.drunk_ml = ml;
+        }
+        nvs_close(h);
+    }
+}
+
+// 新的喝水／加水事件：存 flash、送 App，喝水的量算進今天的累積
+static void on_cup_event(const cup_event_t *ev)
+{
+    drink_log_add(ev);   // 先存 flash，有連線就立刻送 0x07
+    uint16_t goal, cup;
+    ble_cup_goal(&goal, &cup);
+    if (ev->kind != CUP_EVT_DRINK || cup == 0) {
+        return;
+    }
+    float pct = ev->before_pct - ev->after_pct;
+    uint32_t ml = pct > 0 ? (uint32_t)(pct * (float)cup / 100.0f + 0.5f) : 0;
+    uint32_t now;
+    if (!hydro_now(&now)) {
+        s_hydro_pending_ml += ml;
+        ESP_LOGI("HYDRO", "喝了 %" PRIu32 " ml（還沒對時，對時後算進今天）", ml);
+        return;
+    }
+    cup_hydro_add_ml(&s_hydro, now, LED_TZ_OFFSET_S, ml);
+    hydro_save();
+    ESP_LOGI("HYDRO", "喝了 %" PRIu32 " ml，今天累積 %" PRIu32 " ml（目標 %u ml）", ml, s_hydro.drunk_ml, (unsigned)goal);
+}
+
+typedef enum { LEDW_OFF, LEDW_CHARGING, LEDW_FULL, LEDW_REMIND } led_want_t;
+static const char *const k_led_want_words[] = { "全暗", "藍色呼吸燈", "綠燈恆亮", "黃燈每 5 分鐘閃 2 下" };
+static led_want_t s_led_want = LEDW_OFF;
+static uint32_t s_led_last_ms;
+static bool s_led_parked;   // 已經 led_status_prepare_sleep（腳位低電位、LEDC 關掉）
+static bool s_full_latched; // 充電中看到 ≥ LED_FULL_MV：之後判斷變成「未知」（充飽還插著）也維持綠燈
+
+// 主迴圈每一輪呼叫（活動中 100 ms、休眠中 250 ms）。優先順序（上面的蓋過下面的）：
+//   1. 充電中 → 藍色呼吸燈；充飽（充電中而且電池 ≥ LED_FULL_MV）→ 綠燈恆亮。休眠中也亮
+//   2. 電量 ≤ LED_LOW_BATT_PCT → 拿起杯子時閃紅燈 5 秒（led_on_pickup；閃的時候不會被 3. 蓋掉）
+//   3. 喝水落後（11:00、15:00 檢查點沒達標，19:00 以前）→ 每 5 分鐘黃燈閃 2 下，休眠中也閃，喝到達標就停
+//   4. 其他、休眠中 → 全暗（休眠中把腳位收起來，避免漏電）
+static void led_policy(bool dozing)
+{
+#if LED_DEMO
+    if (s_led_demo_running) {
+        return;
+    }
+#endif
+    uint32_t now_ms = uptime_ms();
+    uint32_t unix_now = 0;
+    bool time_known = hydro_now(&unix_now);
+    uint16_t goal, cup;
+    ble_cup_goal(&goal, &cup);
+
+    // 還沒對時時喝的量：對時後算進今天
+    if (time_known && s_hydro_pending_ml) {
+        cup_hydro_add_ml(&s_hydro, unix_now, LED_TZ_OFFSET_S, s_hydro_pending_ml);
+        s_hydro_pending_ml = 0;
+        hydro_save();
+    }
+
+    int avg_mv = cup_batt_avg_mv(&s_batt_pct);
+    bool charging = (s_charge_last == CUP_CHARGE_YES);
+    if (charging && avg_mv >= LED_FULL_MV) {
+        s_full_latched = true;
+    } else if (s_charge_last == CUP_CHARGE_NO || avg_mv < LED_FULL_EXIT_MV) {
+        s_full_latched = false;   // 看到拔掉（電壓掉）或電壓不夠高：不算充飽
+    }
+
+    led_want_t want = LEDW_OFF;
+    char why[96];
+    int deficit = 0;
+    if (s_full_latched && (charging || s_charge_last == CUP_CHARGE_UNKNOWN)) {
+        want = LEDW_FULL;
+        snprintf(why, sizeof(why), "充飽（電池 %d mV，%s）", avg_mv, charging ? "充電中" : "充電後電壓平平的");
+    } else if (charging) {
+        want = LEDW_CHARGING;
+        snprintf(why, sizeof(why), "充電中（電池 %d mV）", avg_mv);
+    } else if (!time_known) {
+        snprintf(why, sizeof(why), "沒在充電；還沒對時，不判斷喝水進度");
+    } else if (goal == 0) {
+        // cup ≠ 0 = App 寫了目標 0（清除）：黃燈正在閃的話，下面 want 變了會馬上關掉
+        snprintf(why, sizeof(why), cup ? "沒在充電；喝水目標已清除" : "沒在充電；App 還沒設定喝水目標");
+    } else if (cup_hydro_behind(&s_hydro, unix_now, LED_TZ_OFFSET_S, goal, &deficit)) {
+        want = LEDW_REMIND;
+        snprintf(why, sizeof(why), "喝水落後：要 %" PRIu32 " ml、已喝 %" PRIu32 " ml，差 %d ml",
+                 cup_hydro_required(unix_now, LED_TZ_OFFSET_S, goal), s_hydro.drunk_ml, deficit);
+    } else {
+        snprintf(why, sizeof(why), "%s（已喝 %" PRIu32 " ml，目前要求 %" PRIu32 " ml）",
+                 cup_hydro_in_day(unix_now, LED_TZ_OFFSET_S) ? "喝水進度達標" : "19:00～07:00 不提醒",
+                 s_hydro.drunk_ml, cup_hydro_required(unix_now, LED_TZ_OFFSET_S, goal));
+    }
+
+    if (want != s_led_want) {
+        ESP_LOGI("LED_RULE", "%s → %s", why, k_led_want_words[want]);
+        s_led_want = want;
+        s_led_last_ms = now_ms - LED_REMIND_EVERY_MS;   // 喝水落後：馬上閃第一輪
+        s_led_parked = false;
+        if (led_status_get() != LED_BLINK_RED) {        // 低電量紅燈正在閃：讓它閃完（優先序 2 > 3、4）
+            led_status_set(want == LEDW_CHARGING ? LED_BREATH_BLUE : want == LEDW_FULL ? LED_GREEN : LED_OFF);
+        }
+    }
+    if ((want == LEDW_CHARGING || want == LEDW_FULL) && led_status_get() == LED_OFF) {
+        led_status_set(want == LEDW_CHARGING ? LED_BREATH_BLUE : LED_GREEN);   // 紅燈閃完：接回充電燈
+        s_led_parked = false;
+    }
+    if (want == LEDW_REMIND && now_ms - s_led_last_ms >= LED_REMIND_EVERY_MS && led_status_get() != LED_BLINK_RED) {
+        s_led_last_ms = now_ms;
+        s_led_parked = false;
+        ESP_LOGI("LED_RULE", "喝水落後（差 %d ml）→ 黃燈閃 2 下", deficit);
+        led_status_set(LED_BLINK_YELLOW);
+    }
+    if (dozing && !s_led_parked && want != LEDW_CHARGING && want != LEDW_FULL && led_status_get() == LED_OFF) {
+        led_status_prepare_sleep();   // 休眠中沒在亮：腳位收起來（黃燈閃完也會收）
+        s_led_parked = true;
+    }
+}
+
+// 拿起杯子（從休眠醒來）時呼叫：電量 ≤ LED_LOW_BATT_PCT 而且沒在充電 → 紅燈每秒閃 1 次、閃 5 秒
+static void led_on_pickup(void)
+{
+    if (s_charge_last == CUP_CHARGE_YES || s_batt_pct_last == 0xFF || s_batt_pct_last > LED_LOW_BATT_PCT) {
+        return;
+    }
+    ESP_LOGI("LED_RULE", "拿起杯子、電量 %u%%（≤ %d%%）→ 紅燈閃 5 秒", (unsigned)s_batt_pct_last, LED_LOW_BATT_PCT);
+    s_led_parked = false;
+    led_status_set(LED_BLINK_RED);
 }
 
 // 休眠中量水位：連讀 10 筆（每筆隔 20 ms）餵給 cup_state 平均。杯子不是直立時不更新水位。
@@ -1271,7 +1552,7 @@ static void doze_measure_water(bool upright)
         cup_event_t ev;
         // 時鐘要和 live_loop 的 cup_event_update 一樣（RTC 計時器），事件的開始時間才對得上
         if (cup_event_doze_water(pct, drink_log_clock_ms(), &ev)) {
-            drink_log_add(&ev);   // 先存 flash，有連線就立刻送 0x07
+            on_cup_event(&ev);
         }
     }
 }
@@ -1290,6 +1571,7 @@ static void doze_loop(uint32_t idle_ms, const cup_motion_t *last)
     }
     ble_cup_set_low_power(true);
     ble_cup_send_state(CUP_STATE_DOZING, 0);
+    s_dozing = true;
 
     uint32_t sub_count = ble_cup_subscribe_count();
     uint32_t resend_at = 0;   // 0 = 沒有待補送
@@ -1305,6 +1587,7 @@ static void doze_loop(uint32_t idle_ms, const cup_motion_t *last)
 
         // 休眠中也要處理事件的 ACK 與補傳（App 可能在休眠中連上）
         drink_log_poll(true);
+        led_policy(true);
         ble_cup_check_idle();   // 沒人用的連線卡著時斷開，水杯才找得到
 
         // App 剛連上／訂閱：1.5 秒後補送「休眠中」、最新水位和休眠前最後的姿態，
@@ -1355,6 +1638,7 @@ static void doze_loop(uint32_t idle_ms, const cup_motion_t *last)
     }
 
     // 喚醒：IMU 重置回一般模式（同時清掉 WOM 的閂鎖），BLE 恢復快速參數
+    s_dozing = false;
     uint32_t dozed_s = (uptime_ms() - start) / 1000;
     test_imu_id();
     cup_motion_mark_moving(uptime_ms());
@@ -1363,6 +1647,9 @@ static void doze_loop(uint32_t idle_ms, const cup_motion_t *last)
     ble_cup_send_state(CUP_STATE_ACTIVE, 0);
     printf("[休眠] %s，喚醒（休眠了 %" PRIu32 " 秒）\n",
            ble_ota_active() ? "開始藍牙更新韌體" : tool_cmd_active() ? "校正工具送來指令" : "偵測到移動", dozed_s);
+    if (!ble_ota_active() && !tool_cmd_active()) {
+        led_on_pickup();
+    }
 }
 
 // 欄寬（以終端機顯示寬度計算，中文字算 2 格）
@@ -1485,10 +1772,11 @@ static void live_loop(void)
             bool fresh = have_e && cup_water_get(&wpct) && !cup_water_holding();
             cup_event_t ev;
             if (cup_event_update(motion.pose, motion.moving, fresh, wpct, drink_log_clock_ms(), &ev)) {
-                drink_log_add(&ev);   // 先存 flash，有連線就立刻送 0x07
+                on_cup_event(&ev);
             }
         }
         drink_log_poll(false);
+        led_policy(false);
         ble_cup_check_idle();
         if (tick % BATTERY_EVERY == 0) {
             bat_mv = battery_update();
@@ -1623,6 +1911,40 @@ static void live_loop(void)
 /* ========================================================================== */
 /*  主程式                                                                      */
 /* ========================================================================== */
+#if LED_DEMO
+/* -------------------------------------------------------------------------- */
+/*  RGB LED 開機測試：全暗 2 秒 → 藍色呼吸 9 秒 → 綠燈 3 秒 → 紅燈閃 5 秒 → 黃燈閃 2 下 → 全暗          */
+/* -------------------------------------------------------------------------- */
+static void led_demo_task(void *arg)
+{
+    (void)arg;
+    static const char *TAG = "LED_DEMO";
+    static const struct { led_pattern_t p; uint32_t ms; } k_steps[] = {
+        { LED_OFF, 2000 },
+        { LED_BREATH_BLUE, 9000 },
+        { LED_GREEN, 3000 },
+        { LED_BLINK_RED, 5000 },     // 閃完自己熄滅
+        { LED_BLINK_YELLOW, 1500 },  // 閃 2 下約 1.2 秒，自己熄滅
+        { LED_OFF, 0 },
+    };
+    size_t n = sizeof(k_steps) / sizeof(k_steps[0]);
+    ESP_LOGI(TAG, "開始 RGB LED 燈號測試（共 %u 段）", (unsigned)n);
+    for (size_t i = 0; i < n; i++) {
+        if (k_steps[i].ms) {
+            ESP_LOGI(TAG, "第 %u 段：%s，%.1f 秒", (unsigned)(i + 1), led_status_name(k_steps[i].p),
+                     k_steps[i].ms / 1000.0);
+        } else {
+            ESP_LOGI(TAG, "第 %u 段：%s", (unsigned)(i + 1), led_status_name(k_steps[i].p));
+        }
+        led_status_set(k_steps[i].p);
+        vTaskDelay(pdMS_TO_TICKS(k_steps[i].ms));
+    }
+    ESP_LOGI(TAG, "RGB LED 燈號測試結束");
+    s_led_demo_running = false;
+    vTaskDelete(NULL);
+}
+#endif
+
 void app_main(void)
 {
     // 這次開機是冷開機，還是從深度睡眠醒來（v6 起用 esp_sleep_get_wakeup_causes 的 bitmap）
@@ -1650,8 +1972,21 @@ void app_main(void)
     printf("\n\n");
     print_rule('=');
     printf("  smart_cup 硬體接線測試（XIAO ESP32-C6）\n");
-    printf("  SDA=D4(GPIO22)  SCL=D5(GPIO23)  IMU INT=D1(GPIO1)  MPR121 IRQ=D2(GPIO2)  電池=D0(GPIO0)\n");
+    printf("  SDA=D4(GPIO22)  SCL=D5(GPIO23)  IMU INT=D1(GPIO1)  MPR121 IRQ=D2(GPIO2)  電池=D0(GPIO0)  插電=D3(GPIO21)\n");
     print_rule('=');
+    if (!s_woke_from_sleep && nvs_err == ESP_OK) {
+        hydro_load();   // 冷開機：今天累積的喝水量從 flash 讀回來（對時後不是同一天就歸零）
+    }
+    vbus_sense_init();   // D3 插電偵測（要在第一次 battery_update 之前）
+    // RGB LED（D8／D9／D10），亮燈規則見 led_policy
+    if (led_status_init() == ESP_OK) {
+#if LED_DEMO
+        if (!s_woke_from_sleep) {
+            s_led_demo_running = true;
+            xTaskCreate(led_demo_task, "led_demo", 3072, NULL, 2, NULL);
+        }
+#endif
+    }
     if (nvs_err != ESP_OK) {
         printf("  警告：NVS 初始化失敗（%s），喝水事件不會存進 flash、BLE 可能也起不來\n", esp_err_to_name(nvs_err));
     } else if (nvs_erased) {
