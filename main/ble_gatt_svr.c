@@ -56,8 +56,18 @@ enum { CHR_TIME = 1, CHR_DATA, CHR_ACK, CHR_STATUS, CHR_TOOL };
 /*  狀態                                                                        */
 /* ========================================================================== */
 static uint16_t s_data_handle, s_status_handle, s_tool_handle;
-static volatile uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
-static volatile bool s_data_sub, s_status_sub, s_tool_sub;
+
+// 連線（0.9.0 起最多 2 條）：手機 App 連著時，電腦的校正工具也能連上來（不用先關 App）。
+// 每條連線各自記錄訂閱了哪些 Notify。只在 NimBLE host task 裡新增／清除，主迴圈只讀（讀到剛斷的也只是送失敗）
+#define MAX_LINKS               CONFIG_BT_NIMBLE_MAX_CONNECTIONS
+typedef struct {
+    volatile uint16_t handle;           // BLE_HS_CONN_HANDLE_NONE = 空的
+    volatile bool data_sub;             // 訂閱 Data Notify（手機 App）
+    volatile bool status_sub;           // 訂閱 Device Status
+    volatile bool tool_sub;             // 訂閱藍牙校正（電腦的校正工具）
+    volatile uint32_t last_activity_ms; // 最後一次讀寫／訂閱（閒置連線判斷）
+} link_t;
+static link_t s_links[MAX_LINKS];
 static volatile bool s_started;
 static uint8_t s_own_addr_type;
 static char s_name[20];
@@ -66,6 +76,7 @@ static char s_name[20];
 static uint8_t s_addr_le[6];
 static volatile bool s_addr_valid;
 static volatile uint8_t s_battery = 0xFF;
+static volatile uint8_t s_status_flags;   // Device Status byte 10（0.9.0 起）：CUP_STATUS_FLAG_*（充電狀態）
 static volatile uint32_t s_notify_count, s_ack_count;
 static volatile uint32_t s_subscribe_count;
 static volatile bool s_low_power;
@@ -92,6 +103,24 @@ static const struct ble_gap_upd_params k_conn_ota = {
 };
 static volatile bool s_ota_mode;
 
+// 休眠時的廣播間隔（單位 0.625 ms）。2026-12-09 實測 Mac 掃描大約只有 10% 的時間在聽：
+//   1 秒（原本）→ 約每 10～12 秒才被聽到一次，校正工具掃 6 秒常常找不到；318.75 ms → 第一次被聽到要約 5 秒
+// 改成 Apple 建議「容易被找到」範圍裡最快的 152.5 ms，每秒約 6.5 次廣播（比 1 秒多耗電，粗估 0.1～0.2 mA）
+#define ADV_DOZE_ITVL           244
+
+// 已經有一條連線（通常是手機 App）、水杯醒著時，繼續廣播讓電腦的校正工具連得上（100 ms）。
+// 休眠中有連線就不廣播（不為了偶爾才開的工具多耗電）：要用工具時拿起水杯晃一下叫醒它
+#define ADV_CONNECTED_ITVL      160
+
+// 閒置連線：連著、但沒訂閱 Data Notify（不是 App）、校正工具和藍牙更新都沒在用，超過這麼久就斷開，水杯恢復廣播。
+// 實測 Mac 在工具關掉後留著一條沒人用的連線，水杯一直不廣播、手機和電腦都找不到（2026-12-09）
+#define BLE_IDLE_LINK_MS        120000
+
+static uint32_t ble_now_ms(void)
+{
+    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
 static void request_conn_params(uint16_t conn)
 {
     // 藍牙更新中優先；其次看是不是休眠中
@@ -103,12 +132,43 @@ static void request_conn_params(uint16_t conn)
 }
 
 static void advertise(void);
+static void adv_update(void);
 
-// Device Status 的內容：[電量, major, minor, patch, 位址 6 bytes（最高位元組在前）]，回傳長度（10；沒有位址時 4）
+static link_t *link_find(uint16_t handle)
+{
+    for (int i = 0; i < MAX_LINKS; i++) {
+        if (s_links[i].handle == handle && handle != BLE_HS_CONN_HANDLE_NONE) {
+            return &s_links[i];
+        }
+    }
+    return NULL;
+}
+
+static int link_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < MAX_LINKS; i++) {
+        if (s_links[i].handle != BLE_HS_CONN_HANDLE_NONE) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static void link_touch(uint16_t handle)
+{
+    link_t *l = link_find(handle);
+    if (l != NULL) {
+        l->last_activity_ms = ble_now_ms();
+    }
+}
+
+// Device Status 的內容：[電量, major, minor, patch, 位址 6 bytes（最高位元組在前）, 旗標]，
+// 回傳長度（11；沒有位址時 4）
 static size_t status_fill(uint8_t battery, uint8_t st[CUP_STATUS_LEN])
 {
     return cup_status_encode(battery, CUP_FW_MAJOR, CUP_FW_MINOR, CUP_FW_PATCH,
-                             s_addr_valid ? s_addr_le : NULL, st);
+                             s_addr_valid ? s_addr_le : NULL, s_status_flags, st);
 }
 
 static void put_u32(uint8_t *p, uint32_t v)
@@ -126,6 +186,7 @@ static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
                       struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     int which = (int)(intptr_t)arg;
+    link_touch(conn_handle);   // 有讀寫就不是閒置連線
 
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
         if (which == CHR_STATUS) {
@@ -257,52 +318,66 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status == 0) {
-            s_conn = event->connect.conn_handle;
-            printf("[BLE] App 已連線\n");
-            if (s_low_power) {
-                request_conn_params(event->connect.conn_handle);   // 休眠中連上：直接用省電參數
+            uint16_t h = event->connect.conn_handle;
+            for (int i = 0; i < MAX_LINKS; i++) {
+                if (s_links[i].handle == BLE_HS_CONN_HANDLE_NONE) {
+                    s_links[i] = (link_t){ .handle = h, .last_activity_ms = ble_now_ms() };
+                    break;
+                }
             }
-        } else {
-            advertise();
+            printf("[BLE] 裝置已連線（目前 %d 條連線）\n", link_count());
+            if (s_low_power) {
+                request_conn_params(h);   // 休眠中連上：直接用省電參數
+            }
         }
+        adv_update();   // 還能再連一條、而且醒著 → 繼續廣播給電腦的校正工具
         return 0;
 
-    case BLE_GAP_EVENT_DISCONNECT:
-        printf("[BLE] App 已斷線（原因 0x%x），重新廣播\n", event->disconnect.reason);
-        s_conn = BLE_HS_CONN_HANDLE_NONE;
-        s_data_sub = false;
-        s_status_sub = false;
-        ble_ota_on_disconnect();   // 藍牙更新到一半斷線：取消，舊韌體不受影響
-        s_tool_sub = false;
-        tool_cmd_ble_disconnected();   // 藍牙校正：停止送 @LIVE
-        if (s_started) {
-            advertise();
+    case BLE_GAP_EVENT_DISCONNECT: {
+        uint16_t h = event->disconnect.conn.conn_handle;
+        link_t *l = link_find(h);
+        bool was_tool = l != NULL && l->tool_sub;
+        if (l != NULL) {
+            l->handle = BLE_HS_CONN_HANDLE_NONE;
+            l->data_sub = l->status_sub = l->tool_sub = false;
         }
+        printf("[BLE] 裝置已斷線（原因 0x%x），剩 %d 條連線\n", event->disconnect.reason, link_count());
+        ble_ota_on_disconnect(h);   // 正在藍牙更新的那條斷了：取消，舊韌體不受影響
+        if (was_tool) {
+            tool_cmd_ble_disconnected();   // 藍牙校正：停止送 @LIVE
+        }
+        adv_update();
         return 0;
+    }
 
     case BLE_GAP_EVENT_ADV_COMPLETE:
-        if (s_started) {
-            advertise();
-        }
+        adv_update();
         return 0;
 
-    case BLE_GAP_EVENT_SUBSCRIBE:
+    case BLE_GAP_EVENT_SUBSCRIBE: {
+        link_t *l = link_find(event->subscribe.conn_handle);
+        if (l == NULL) {
+            return 0;
+        }
+        l->last_activity_ms = ble_now_ms();
+        bool on = event->subscribe.cur_notify;
         if (event->subscribe.attr_handle == s_data_handle) {
-            s_data_sub = event->subscribe.cur_notify;
-            if (s_data_sub) {
+            l->data_sub = on;
+            if (on) {
                 s_subscribe_count++;
             }
-            printf("[BLE] Data Notify %s\n", s_data_sub ? "已訂閱，開始送資料" : "取消訂閱");
+            printf("[BLE] Data Notify %s\n", on ? "已訂閱，開始送資料" : "取消訂閱");
         } else if (event->subscribe.attr_handle == s_status_handle) {
-            s_status_sub = event->subscribe.cur_notify;
+            l->status_sub = on;
         } else if (event->subscribe.attr_handle == s_tool_handle) {
-            s_tool_sub = event->subscribe.cur_notify;
-            printf("[BLE] 校正工具%s\n", s_tool_sub ? "用藍牙連上了" : "取消訂閱");
-            if (!s_tool_sub) {
+            l->tool_sub = on;
+            printf("[BLE] 校正工具%s\n", on ? "用藍牙連上了" : "取消訂閱");
+            if (!on) {
                 tool_cmd_ble_disconnected();
             }
         }
         return 0;
+    }
 
     case BLE_GAP_EVENT_CONN_UPDATE:
         if (event->conn_update.status == 0) {
@@ -352,13 +427,33 @@ static void advertise(void)
     memset(&params, 0, sizeof(params));
     params.conn_mode = BLE_GAP_CONN_MODE_UND;
     params.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    if (s_low_power) {
-        params.itvl_min = 1600;   // 1 秒（單位 0.625 ms）：休眠時放慢廣播省電
-        params.itvl_max = 1600;
-    }                             // 0 = NimBLE 預設的快速廣播
+    if (link_count() > 0) {
+        params.itvl_min = ADV_CONNECTED_ITVL;   // 已經有連線（醒著才會廣播）：給電腦的校正工具連
+        params.itvl_max = ADV_CONNECTED_ITVL;
+    } else if (s_low_power) {
+        params.itvl_min = ADV_DOZE_ITVL;        // 休眠時放慢廣播省電，但不能慢到找不到（見 ADV_DOZE_ITVL）
+        params.itvl_max = ADV_DOZE_ITVL;
+    }                                           // 0 = NimBLE 預設的快速廣播
     rc = ble_gap_adv_start(s_own_addr_type, NULL, BLE_HS_FOREVER, &params, gap_event, NULL);
     if (rc != 0 && rc != BLE_HS_EALREADY) {
         printf("[BLE] 開始廣播失敗 rc=%d\n", rc);
+    }
+}
+
+// 要不要廣播（0.9.0 起）：
+//   沒有連線            → 廣播（醒著快速、休眠 152.5 ms）
+//   1 條連線、醒著      → 廣播（100 ms），電腦的校正工具連得上，手機 App 不用斷
+//   1 條連線、休眠中    → 不廣播（不為了偶爾才開的工具多耗電；拿起水杯晃一下就會醒來廣播）
+//   2 條連線（滿了）    → 不廣播
+static void adv_update(void)
+{
+    if (!s_started) {
+        return;
+    }
+    int n = link_count();
+    ble_gap_adv_stop();   // 間隔可能變了：先停再用新的參數開始
+    if (n == 0 || (n < MAX_LINKS && !s_low_power)) {
+        advertise();
     }
 }
 
@@ -398,6 +493,10 @@ static void host_task(void *param)
 esp_err_t ble_cup_init(void)
 {
     // NVS（BLE 控制器存 PHY 校正資料要用）已經在 app_main 一開始初始化過
+    // 連線表全部設成「空的」（static 變數初始是 0，但 0 也可能是一條有效連線的編號）
+    for (int i = 0; i < MAX_LINKS; i++) {
+        s_links[i].handle = BLE_HS_CONN_HANDLE_NONE;
+    }
     s_evt_ack_q = xQueueCreate(EVT_ACK_QUEUE_LEN, sizeof(uint16_t));
     if (s_evt_ack_q == NULL) {
         return ESP_ERR_NO_MEM;
@@ -441,25 +540,26 @@ esp_err_t ble_cup_init(void)
 /*  送資料                                                                      */
 /* ========================================================================== */
 // 送出成功（交給 NimBLE）回傳 true；沒連線、沒訂閱或記憶體不足回傳 false
+// 送給每一條有訂閱的連線（通常只有手機 App）。至少送出一條就回傳 true
 static bool notify_data_ts(uint8_t type, uint32_t value, uint32_t timestamp)
 {
-    uint16_t conn = s_conn;
-    if (conn == BLE_HS_CONN_HANDLE_NONE || !s_data_sub) {
-        return false;
-    }
     uint8_t buf[DATA_LEN];
     buf[0] = type;
     put_u32(&buf[1], value);
     put_u32(&buf[5], timestamp);
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(buf, sizeof(buf));
-    if (om == NULL) {
-        return false;
+    bool sent = false;
+    for (int i = 0; i < MAX_LINKS; i++) {
+        uint16_t conn = s_links[i].handle;
+        if (conn == BLE_HS_CONN_HANDLE_NONE || !s_links[i].data_sub) {
+            continue;
+        }
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(buf, sizeof(buf));
+        if (om != NULL && ble_gatts_notify_custom(conn, s_data_handle, om) == 0) {   // om 由 NimBLE 釋放
+            s_notify_count++;
+            sent = true;
+        }
     }
-    if (ble_gatts_notify_custom(conn, s_data_handle, om) != 0) {   // om 由 NimBLE 釋放
-        return false;
-    }
-    s_notify_count++;
-    return true;
+    return sent;
 }
 
 static void notify_data(uint8_t type, uint32_t value)
@@ -504,19 +604,27 @@ void ble_cup_send_attitude(float pitch_deg, float roll_deg)
 
 void ble_cup_set_battery(uint8_t pct)
 {
-    if (pct == s_battery) {
+    ble_cup_set_status(pct, s_status_flags);
+}
+
+void ble_cup_set_status(uint8_t pct, uint8_t flags)
+{
+    if (pct == s_battery && flags == s_status_flags) {
         return;
     }
     s_battery = pct;
-    uint16_t conn = s_conn;
-    if (conn == BLE_HS_CONN_HANDLE_NONE || !s_status_sub) {
-        return;
-    }
+    s_status_flags = flags;   // 電量或充電狀態一變就 Notify（不等下一次量測週期）
     uint8_t st[CUP_STATUS_LEN];
     size_t st_len = status_fill(pct, st);
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(st, (uint16_t)st_len);
-    if (om != NULL) {
-        ble_gatts_notify_custom(conn, s_status_handle, om);
+    for (int i = 0; i < MAX_LINKS; i++) {
+        uint16_t conn = s_links[i].handle;
+        if (conn == BLE_HS_CONN_HANDLE_NONE || !s_links[i].status_sub) {
+            continue;
+        }
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(st, (uint16_t)st_len);
+        if (om != NULL) {
+            ble_gatts_notify_custom(conn, s_status_handle, om);
+        }
     }
 }
 
@@ -545,20 +653,33 @@ uint32_t ble_cup_time_sync_count(void)
 
 bool ble_cup_tool_notify(const char *line)
 {
-    uint16_t conn = s_conn;
-    if (conn == BLE_HS_CONN_HANDLE_NONE || !s_tool_sub) {
-        return false;
+    bool sent = false;
+    for (int i = 0; i < MAX_LINKS; i++) {   // 訂閱藍牙校正的連線（電腦的校正工具）
+        uint16_t conn = s_links[i].handle;
+        if (conn == BLE_HS_CONN_HANDLE_NONE || !s_links[i].tool_sub) {
+            continue;
+        }
+        size_t len = strlen(line);
+        uint16_t mtu = ble_att_mtu(conn);
+        if (mtu > 3 && len > (size_t)(mtu - 3)) {
+            len = mtu - 3;   // 一個 Notify 放不下就截掉（@ 回覆最長約 130 bytes，MTU 通常 ≥ 185）
+        }
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(line, (uint16_t)len);
+        if (om != NULL && ble_gatts_notify_custom(conn, s_tool_handle, om) == 0) {   // om 由 NimBLE 釋放
+            sent = true;
+        }
     }
-    size_t len = strlen(line);
-    uint16_t mtu = ble_att_mtu(conn);
-    if (mtu > 3 && len > (size_t)(mtu - 3)) {
-        len = mtu - 3;   // 一個 Notify 放不下就截掉（@ 回覆最長約 130 bytes，MTU 通常 ≥ 185）
+    return sent;
+}
+
+static void request_all_conn_params(void)
+{
+    for (int i = 0; i < MAX_LINKS; i++) {
+        uint16_t conn = s_links[i].handle;
+        if (conn != BLE_HS_CONN_HANDLE_NONE) {
+            request_conn_params(conn);
+        }
     }
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(line, (uint16_t)len);
-    if (om == NULL) {
-        return false;
-    }
-    return ble_gatts_notify_custom(conn, s_tool_handle, om) == 0;   // om 由 NimBLE 釋放
 }
 
 void ble_cup_set_ota_mode(bool on)
@@ -567,9 +688,8 @@ void ble_cup_set_ota_mode(bool on)
         return;
     }
     s_ota_mode = on;
-    uint16_t conn = s_conn;
-    if (s_started && conn != BLE_HS_CONN_HANDLE_NONE) {
-        request_conn_params(conn);
+    if (s_started) {
+        request_all_conn_params();
     }
 }
 
@@ -587,19 +707,32 @@ void ble_cup_set_low_power(bool on)
     if (!s_started) {
         return;
     }
-    uint16_t conn = s_conn;
-    if (conn != BLE_HS_CONN_HANDLE_NONE) {
-        request_conn_params(conn);
-    } else {
-        // 廣播中：用新的間隔重新開始廣播
-        ble_gap_adv_stop();
-        advertise();
-    }
+    request_all_conn_params();
+    adv_update();   // 休眠：有連線就停止廣播、沒連線改用休眠的間隔；醒來：恢復
 }
 
 uint32_t ble_cup_subscribe_count(void)
 {
     return s_subscribe_count;
+}
+
+void ble_cup_check_idle(void)
+{
+    if (!s_started || ble_ota_active() || tool_cmd_active()) {
+        return;
+    }
+    uint32_t now = ble_now_ms();
+    for (int i = 0; i < MAX_LINKS; i++) {
+        link_t *l = &s_links[i];
+        uint16_t conn = l->handle;
+        if (conn == BLE_HS_CONN_HANDLE_NONE || l->data_sub || now - l->last_activity_ms < BLE_IDLE_LINK_MS) {
+            continue;
+        }
+        l->last_activity_ms = now;   // 斷線事件來之前不要重複送
+        printf("[BLE] 連線閒置超過 %d 秒（沒有訂閱 App 資料、校正工具和藍牙更新都沒在用），斷開\n",
+               BLE_IDLE_LINK_MS / 1000);
+        ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
+    }
 }
 
 void ble_cup_shutdown(void)
@@ -608,13 +741,15 @@ void ble_cup_shutdown(void)
         return;
     }
     s_started = false;   // 之後不再自動重新廣播
-    uint16_t conn = s_conn;
-    if (conn != BLE_HS_CONN_HANDLE_NONE) {
-        ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
-        // 等斷線事件送出去（最多 300 ms）
-        for (int i = 0; i < 30 && s_conn != BLE_HS_CONN_HANDLE_NONE; i++) {
-            vTaskDelay(pdMS_TO_TICKS(10));
+    for (int i = 0; i < MAX_LINKS; i++) {
+        uint16_t conn = s_links[i].handle;
+        if (conn != BLE_HS_CONN_HANDLE_NONE) {
+            ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
         }
+    }
+    // 等斷線事件送出去（最多 300 ms）
+    for (int i = 0; i < 30 && link_count() > 0; i++) {
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
     ble_gap_adv_stop();
 }
@@ -622,8 +757,13 @@ void ble_cup_shutdown(void)
 ble_cup_state_t ble_cup_state(void)
 {
     if (!s_started) return BLE_CUP_OFF;
-    if (s_conn == BLE_HS_CONN_HANDLE_NONE) return BLE_CUP_ADVERTISING;
-    return s_data_sub ? BLE_CUP_SUBSCRIBED : BLE_CUP_CONNECTED;
+    if (link_count() == 0) return BLE_CUP_ADVERTISING;
+    for (int i = 0; i < MAX_LINKS; i++) {
+        if (s_links[i].handle != BLE_HS_CONN_HANDLE_NONE && s_links[i].data_sub) {
+            return BLE_CUP_SUBSCRIBED;   // 手機 App 連著（有訂閱資料）
+        }
+    }
+    return BLE_CUP_CONNECTED;
 }
 
 const char *ble_cup_name(void)

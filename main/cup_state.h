@@ -8,8 +8,9 @@
  *   事件：由姿態與水位偵測喝水／加水（拿起來喝的規則和 App 的 lib/state/drink_detector.dart 一致；
  *         0.4.0 起另外有「直立不動時水位下降也算喝水」，給用吸管喝的情況），
  *         產生 BLE 0x07 DRINK_EVENT 的 value；儲存與補傳在 drink_log.c
- *   Device Status：BLE 3c8b0005 的內容（電量、版本、BLE 位址）
+ *   Device Status：BLE 3c8b0005 的內容（電量、版本、BLE 位址、旗標）
  *   電量：電池電壓 → 百分比
+ *   充電：由電池電壓的變化（和「USB 接在電腦上」）推測是否在充電
  */
 #pragma once
 
@@ -141,16 +142,62 @@ uint32_t cup_event_encode(const cup_event_t *ev, uint16_t seq, bool time_unknown
 /* ========================================================================== */
 /*  Device Status（BLE 3c8b0005）                                               */
 /* ========================================================================== */
-// 韌體 0.4.0 起 10 bytes：[電量 %（0xFF = 未知）, 韌體 major, minor, patch, BLE 位址 6 bytes]。
+// 11 bytes：[電量 %（0xFF = 未知）, 韌體 major, minor, patch, BLE 位址 6 bytes, 旗標]。
+//   韌體 0.4.0～0.8.x 是 10 bytes（沒有旗標）；舊 App 只讀前 10 bytes，多一個 byte 不影響。
 // 位址是「顯示順序」（最高位元組在前）：58:E6:C5:12:E0:CE → 58 E6 C5 12 E0 CE。
 //   addr_le：NimBLE ble_hs_id_copy_addr 給的位址（最低位元組在前），這裡會反過來；
-//            NULL = 位址還沒準備好（BLE 還沒 sync）→ 只填前 4 bytes。
+//            NULL = 位址還沒準備好（BLE 還沒 sync）→ 只填前 4 bytes（旗標也不送）。
+//   flags：byte 10，CUP_STATUS_FLAG_*（cup_charge_flags 算出來的），沒用到的 bit 填 0。
 // 回傳寫進 out 的長度：有位址 CUP_STATUS_LEN，沒有位址 CUP_STATUS_LEN_NO_ADDR
-// （App 看到長度 < 10 會改用手機平台給的 remoteId，不會拿到一個全 0 的假位址）。
-#define CUP_STATUS_LEN          10
+// （App 看到長度 < 10 會改用手機平台給的 remoteId，不會拿到一個全 0 的假位址；
+//   長度 < 11 = 沒有旗標，當成充電狀態未知）。
+#define CUP_STATUS_LEN          11
 #define CUP_STATUS_LEN_NO_ADDR  4
+#define CUP_STATUS_FLAG_CHARGING        0x01   // bit 0：1 = 充電中
+#define CUP_STATUS_FLAG_CHARGING_KNOWN  0x02   // bit 1：1 = bit 0 可信；0 = 未知（App 不顯示充電圖示）
 size_t cup_status_encode(uint8_t battery, uint8_t major, uint8_t minor, uint8_t patch,
-                         const uint8_t *addr_le, uint8_t out[CUP_STATUS_LEN]);
+                         const uint8_t *addr_le, uint8_t flags, uint8_t out[CUP_STATUS_LEN]);
 
 // 電池電壓（mV）→ 電量 %；電壓太低（沒接電池）回傳 0xFF 代表未知
 uint8_t cup_battery_percent(int bat_mv);
+
+/* ========================================================================== */
+/*  充電狀態                                                                    */
+/* ========================================================================== */
+// 硬體上讀不到充電 IC 的狀態（NCHG 只接紅色 LED），也沒有偵測 USB 5 V 的腳位，只能推測：
+//   usb_host = true（USB 接在電腦上、有 USB 主機）→ 一定有 5 V → 充電中（包含已經充飽還插著）
+//   其他情況看電池電壓在最近一段時間（CHG_WINDOW_MS，預設 2 分鐘）的變化：
+//     插上充電器 → 電壓往上跳（充電電流 × 內阻，約 30～50 mV）然後慢慢上升 → 充電中
+//     拔掉       → 電壓往下掉                                                → 沒在充電
+//   規則和門檻見 cup_state.c「充電狀態」的說明（門檻要上硬體再調）。
+typedef enum {
+    CUP_CHARGE_UNKNOWN = 0,   // 還看不出來（剛開機資料不夠、沒接電池）
+    CUP_CHARGE_NO      = 1,   // 沒在充電
+    CUP_CHARGE_YES     = 2,   // 充電中（或充飽了還插著）
+} cup_charge_state_t;
+
+// 最近的電壓紀錄（固定大小，不用 malloc）。呼叫端自己保存；全部填 0 = 剛開始（和 cup_charge_init 一樣）。
+#define CUP_CHARGE_HIST_N   24
+typedef struct {
+    uint32_t t_ms[CUP_CHARGE_HIST_N];   // 量測時間（由舊到新）
+    int16_t mv[CUP_CHARGE_HIST_N];      // 電池電壓（mV）
+    uint8_t n;                          // 目前幾筆
+    uint8_t state;                      // cup_charge_state_t
+    uint8_t yes_src;                    // 為什麼判斷成充電中（cup_state.c 的 CHG_SRC_*）
+    uint8_t rise_n;                     // 連續幾筆看到「上升」
+    uint8_t drop_n;                     // 連續幾筆看到「下降」
+} cup_charge_t;
+
+void cup_charge_init(cup_charge_t *st);
+
+// 每量到一次電池電壓就呼叫一次（活動中約 10 秒、休眠中約 60 秒一次，間隔不固定也可以），回傳目前的判斷。
+//   bat_mv：電池電壓（mV）；< 2500 = 沒接電池 → UNKNOWN，紀錄清掉
+//   usb_host：USB 接在電腦上（有 USB 主機 = 一定有 5 V）
+//   now_ms：量測時間，毫秒，uint32 繞回沒關係
+cup_charge_state_t cup_charge_update(cup_charge_t *st, int bat_mv, bool usb_host, uint32_t now_ms);
+
+// 目前的判斷（不加新資料）
+cup_charge_state_t cup_charge_get(const cup_charge_t *st);
+
+// 充電狀態 → Device Status 的旗標：UNKNOWN → 0、NO → CHARGING_KNOWN、YES → CHARGING | CHARGING_KNOWN
+uint8_t cup_charge_flags(cup_charge_state_t s);

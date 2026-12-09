@@ -22,3 +22,10 @@ echo "=== ota_proto ==="
 cc -std=c11 -Wall -Wextra -Werror -O1 -I ../../main \
    ../../main/ota_proto.c test_ota_proto.c -o build/test_ota_proto
 ./build/test_ota_proto
+
+# 充電狀態推測（電池電壓的變化、USB 接電腦）
+echo
+echo "=== cup_charge ==="
+cc -std=c11 -Wall -Wextra -Werror -O1 -I stub -I ../../main \
+   ../../main/cup_state.c test_cup_charge.c -lm -o build/test_cup_charge
+./build/test_cup_charge

@@ -47,6 +47,8 @@ static uint32_t s_applied_seq;          // 主迴圈每套用一次加 1
 
 static volatile uint32_t s_last_cmd_ms;   // 32 bits：RISC-V 上一次讀寫完成，兩個 task 不會讀到一半
 static volatile bool s_had_cmd;
+static volatile int s_bat_mv = -1;      // 最近一次量到的電池電壓（main.c 給），@PONG 顯示用
+static volatile uint8_t s_charge;       // cup_charge_state_t
 static volatile bool s_live_usb;        // LIVE 1 是從 USB 下的：@LIVE 印到序列埠
 static volatile bool s_live_ble;        // LIVE 1 是從藍牙下的：@LIVE 也用藍牙送（藍牙斷線就停）
 static bool s_reply_ble;                // 正在處理藍牙來的指令：回覆也用藍牙送（只在 tool task 裡用）
@@ -328,8 +330,9 @@ static void handle_line(char *line, bool from_ble)
     if (strcmp(line, "PING") == 0) {
         uint16_t e, f;
         cup_water_get_calibration(&e, &f);
-        reply("@PONG fw=%d.%d.%d name=%s empty=%u full=%u src=%s", CUP_FW_MAJOR, CUP_FW_MINOR, CUP_FW_PATCH,
-              ble_cup_name()[0] ? ble_cup_name() : "-", (unsigned)e, (unsigned)f, s_cal_from_nvs ? "nvs" : "default");
+        reply("@PONG fw=%d.%d.%d name=%s empty=%u full=%u src=%s bat=%d chg=%u", CUP_FW_MAJOR, CUP_FW_MINOR,
+              CUP_FW_PATCH, ble_cup_name()[0] ? ble_cup_name() : "-", (unsigned)e, (unsigned)f,
+              s_cal_from_nvs ? "nvs" : "default", s_bat_mv, (unsigned)s_charge);
     } else if (strcmp(line, "CAL?") == 0) {
         reply_cal();
     } else if (strncmp(line, "CAL SET", 7) == 0) {
@@ -489,4 +492,10 @@ void tool_cmd_ble_line(const uint8_t *data, size_t len)
 void tool_cmd_ble_disconnected(void)
 {
     s_live_ble = false;
+}
+
+void tool_cmd_set_battery(int bat_mv, uint8_t charge)
+{
+    s_bat_mv = bat_mv;
+    s_charge = charge;
 }

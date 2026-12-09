@@ -321,8 +321,12 @@ static void ota_task(void *arg)
         if (xQueueReceive(s_q, &m, portMAX_DELAY) != pdTRUE) {
             continue;
         }
-        if (m.kind != MSG_DISCONNECT) {
+        // 水杯可以同時被兩個裝置連著（0.9.0 起）：更新中只認開始更新的那條連線，
+        // 另一條連線的 BEGIN 才會接手（並取消原本的），斷線也只看那條
+        if (m.kind == MSG_CTRL || (m.kind == MSG_DATA && !s_active)) {
             s_conn = m.conn;
+        } else if (m.kind == MSG_DATA && m.conn != s_conn) {
+            continue;
         }
         switch (m.kind) {
         case MSG_CTRL:
@@ -332,8 +336,10 @@ static void ota_task(void *arg)
             on_data(&m);
             break;
         case MSG_DISCONNECT:
-            cancel("藍牙斷線");
-            s_conn = BLE_HS_CONN_HANDLE_NONE;
+            if (m.conn == s_conn) {
+                cancel("藍牙斷線");
+                s_conn = BLE_HS_CONN_HANDLE_NONE;
+            }
             break;
         default:
             break;
@@ -430,7 +436,7 @@ const struct ble_gatt_svc_def *ble_ota_services(void)
     return k_ota_svcs;
 }
 
-void ble_ota_on_disconnect(void)
+void ble_ota_on_disconnect(uint16_t conn)
 {
     if (s_q == NULL) {
         return;
@@ -440,6 +446,7 @@ void ble_ota_on_disconnect(void)
         return;
     }
     m->kind = MSG_DISCONNECT;
+    m->conn = conn;
     xQueueSend(s_q, m, pdMS_TO_TICKS(OTA_QUEUE_WAIT_MS));
     free(m);
 }

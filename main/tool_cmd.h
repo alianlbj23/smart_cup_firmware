@@ -49,3 +49,6 @@ void tool_cmd_ble_line(const uint8_t *data, size_t len);
 
 // 藍牙斷線：停止送 @LIVE 給藍牙
 void tool_cmd_ble_disconnected(void);
+
+// 最近一次的電池電壓（mV，-1 = 讀不到）和充電判斷（cup_charge_state_t），@PONG 的 bat=、chg= 會帶出來（0.9.0 起）
+void tool_cmd_set_battery(int bat_mv, uint8_t charge);

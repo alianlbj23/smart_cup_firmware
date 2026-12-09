@@ -50,7 +50,7 @@
 #include "esp_err.h"
 
 #define CUP_FW_MAJOR 0
-#define CUP_FW_MINOR 8
+#define CUP_FW_MINOR 9
 #define CUP_FW_PATCH 0
 
 // App 訂閱 Data Notify 後等多久才補送目前狀態與未確認的事件（太早送，App 可能還沒準備好接收而漏掉）
@@ -99,13 +99,20 @@ void ble_cup_set_ota_mode(bool on);
 // 藍牙校正（0.8.0 起）：把 tool_cmd 的一行 @ 回覆用 Notify 送給連著的校正工具（沒訂閱就不送）
 bool ble_cup_tool_notify(const char *line);
 
+// 主迴圈定期呼叫：連著、但沒有 App 訂閱、校正工具和藍牙更新都沒在用的連線，閒置 2 分鐘就斷開，
+// 讓水杯恢復廣播（一次只能連一個裝置，被沒人用的連線卡住時手機和電腦都找不到它）
+void ble_cup_check_idle(void);
+
 // 最後一次量到的電量 %（0xFF = 未知）
 uint8_t ble_cup_battery(void);
 
 // App 每訂閱一次 Data Notify 就加 1（主程式用來判斷「剛訂閱」，馬上補送目前狀態）
 uint32_t ble_cup_subscribe_count(void);
 
-// 更新電量（0～100，0xFF = 未知）；數值有變而且 App 有訂閱時會 Notify
+// 更新電量（0～100，0xFF = 未知）與 Device Status byte 10 的旗標（0.9.0 起，CUP_STATUS_FLAG_*：充電狀態）；
+// 任何一個有變而且 App 有訂閱時馬上 Notify
+void ble_cup_set_status(uint8_t pct, uint8_t flags);
+// 只更新電量（旗標不變）；數值有變而且 App 有訂閱時會 Notify
 void ble_cup_set_battery(uint8_t pct);
 
 // 休眠前呼叫：主動斷開連線、停止廣播，App 會立刻知道水杯斷線（不必等連線逾時）

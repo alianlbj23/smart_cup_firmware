@@ -21,8 +21,8 @@ void ble_ota_init(void);
 // OTA 的 GATT 服務定義（ble_cup_init 一起註冊）
 const struct ble_gatt_svc_def *ble_ota_services(void);
 
-// 連線斷開時呼叫（ble_gatt_svr.c 的 GAP 事件）：更新到一半就取消
-void ble_ota_on_disconnect(void);
+// 連線斷開時呼叫（ble_gatt_svr.c 的 GAP 事件）：斷的是正在更新的那條連線，就取消更新
+void ble_ota_on_disconnect(uint16_t conn);
 
 // 正在接收新韌體：main.c 不休眠
 bool ble_ota_active(void);

@@ -125,7 +125,8 @@ async def find_cup(name: Optional[str], address: Optional[str], timeout: float =
         return n.startswith("SmartCup-")
     dev = await BleakScanner.find_device_by_filter(match, timeout=timeout)
     if dev is None:
-        raise OtaError("找不到水杯（藍牙有開嗎？手機 App 連著的話要先斷開，水杯連著別的裝置時不會被找到）")
+        raise OtaError("找不到水杯：拿起水杯晃一下再試（休眠中連著手機時不廣播）。還是找不到的話：藍牙有開嗎？"
+                       "水杯已經連著兩個裝置了嗎（0.8.x 以前只能連一個，手機 App 連著時要先斷開）？")
     return dev
 
 

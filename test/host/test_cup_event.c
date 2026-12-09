@@ -962,24 +962,27 @@ static void t_static_disabled(void)
 
 static void t_status(void)
 {
-    printf("Device Status：10 bytes，位址是顯示順序（最高位元組在前）\n");
+    printf("Device Status：11 bytes，位址是顯示順序（最高位元組在前），byte 10 = 旗標\n");
     // NimBLE 給的位址是最低位元組在前：58:E6:C5:12:E0:CE → CE E0 12 C5 E6 58
     const uint8_t addr_le[6] = { 0xCE, 0xE0, 0x12, 0xC5, 0xE6, 0x58 };
-    const uint8_t want[CUP_STATUS_LEN] = { 87, 0, 4, 0, 0x58, 0xE6, 0xC5, 0x12, 0xE0, 0xCE };
+    const uint8_t want[CUP_STATUS_LEN] = { 87, 0, 4, 0, 0x58, 0xE6, 0xC5, 0x12, 0xE0, 0xCE, 0x03 };
     uint8_t out[CUP_STATUS_LEN];
     for (int i = 0; i < CUP_STATUS_LEN; i++) {
         out[i] = 0xAA;
     }
-    CHECK(cup_status_encode(87, 0, 4, 0, addr_le, out) == 10);
+    CHECK(CUP_STATUS_LEN == 11);
+    CHECK(cup_status_encode(87, 0, 4, 0, addr_le, cup_charge_flags(CUP_CHARGE_YES), out) == 11);
     for (int i = 0; i < CUP_STATUS_LEN; i++) {
         CHECK(out[i] == want[i]);
     }
+    CHECK(cup_status_encode(87, 0, 4, 0, addr_le, cup_charge_flags(CUP_CHARGE_NO), out) == 11 && out[10] == 0x02);
+    CHECK(cup_status_encode(87, 0, 4, 0, addr_le, cup_charge_flags(CUP_CHARGE_UNKNOWN), out) == 11 && out[10] == 0x00);
 
-    printf("Device Status：位址還沒準備好 → 只有 4 bytes（不送全 0 的假位址）\n");
+    printf("Device Status：位址還沒準備好 → 只有 4 bytes（不送全 0 的假位址，旗標也不送）\n");
     for (int i = 0; i < CUP_STATUS_LEN; i++) {
         out[i] = 0xAA;
     }
-    CHECK(cup_status_encode(0xFF, 0, 4, 0, NULL, out) == 4);
+    CHECK(cup_status_encode(0xFF, 0, 4, 0, NULL, cup_charge_flags(CUP_CHARGE_YES), out) == 4);
     CHECK(out[0] == 0xFF && out[1] == 0 && out[2] == 4 && out[3] == 0);
     for (int i = 4; i < CUP_STATUS_LEN; i++) {
         CHECK(out[i] == 0xAA);   // 後面不動

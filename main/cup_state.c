@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <string.h>
 
 #include "esp_attr.h"   // RTC_DATA_ATTR：深度睡眠時保留
 
@@ -93,6 +94,35 @@
 #define EVT_STATIC_RISE_WINDOW_MS 60000 // 記下起點後這麼久都沒升到門檻：當成讀值漂移，起點作廢重新記。
                                         // 倒水是幾秒內的事；漂移要 1 分鐘內升 3% 才會誤判
 #endif
+
+// 充電狀態（推測）：硬體讀不到充電 IC 的狀態，只能看電池電壓的變化，門檻都要上硬體再調。
+// 電池電壓是 32 次平均，雜訊約 ±5～10 mV；活動中約 10 秒、休眠中約 60 秒量一次。
+// 充電 IC SGM40567-4.2 固定 120 mA 充電，充飽是 4.2 V。
+#ifndef CHG_NO_BATTERY_MV
+#define CHG_NO_BATTERY_MV       2500    // 低於這個 = 沒接電池（和 cup_battery_percent 一樣）→ 未知
+#endif
+#ifndef CHG_WINDOW_MS
+#define CHG_WINDOW_MS           (2u * 60u * 1000u)   // 看最近 2 分鐘的變化（休眠中 60 秒一筆也有 3 筆）
+#endif
+#ifndef CHG_RISE_MV
+#define CHG_RISE_MV             15      // 最新 − 窗內最低 ≥ 這個 → 上升（插上充電器約跳 30～50 mV）
+#endif
+#ifndef CHG_DROP_MV
+#define CHG_DROP_MV             15      // 窗內最高 − 最新 ≥ 這個 → 下降（拔掉充電器、剛充飽拔掉 1 分鐘內會掉幾十 mV）
+#endif
+#ifndef CHG_CONFIRM_N
+#define CHG_CONFIRM_N           2       // 連續幾筆都是上升（下降）才改判斷。雜訊 ±10 mV 時單筆最高和最新可能差到 20，
+                                        // 只看 1 筆會誤判；插拔造成的跳動會一直留著，下一筆一樣看得到
+#endif
+#ifndef CHG_FULL_MV
+#define CHG_FULL_MV             4150    // 剛開機（還沒判斷過）時，窗內沒有升降而且 ≥ 這個 → 當成「充飽了還插著」
+#endif
+#ifndef CHG_FULL_EXIT_MV
+#define CHG_FULL_EXIT_MV        4080    // 上面那種（沒看到上升，只因為電壓高）判斷成充電中的，掉到這個以下就改成沒在充電：
+                                        // 插著的話充電 IC 會在電壓掉到再充電門檻時重新充電，不會一直往下掉。
+                                        // 要比再充電門檻低（看 datasheet／實測），太高會讓插著的杯子在充電中／沒充電間跳
+#endif
+#define CHG_MAX_MV              6000    // 超過這個當成讀錯，截掉（紀錄用 int16）
 
 #define RAD_TO_DEG_F            57.2957795f
 #define ZERO_MAX_TILT_DEG       10.0f
@@ -611,7 +641,7 @@ uint32_t cup_event_encode(const cup_event_t *ev, uint16_t seq, bool time_unknown
 /*  Device Status                                                               */
 /* ========================================================================== */
 size_t cup_status_encode(uint8_t battery, uint8_t major, uint8_t minor, uint8_t patch,
-                         const uint8_t *addr_le, uint8_t out[CUP_STATUS_LEN])
+                         const uint8_t *addr_le, uint8_t flags, uint8_t out[CUP_STATUS_LEN])
 {
     out[0] = battery;
     out[1] = major;
@@ -623,6 +653,7 @@ size_t cup_status_encode(uint8_t battery, uint8_t major, uint8_t minor, uint8_t 
     for (int i = 0; i < 6; i++) {
         out[4 + i] = addr_le[5 - i];   // 最低位元組在前 → 顯示順序（最高位元組在前）
     }
+    out[10] = flags;
     return CUP_STATUS_LEN;
 }
 
@@ -651,4 +682,150 @@ uint8_t cup_battery_percent(int bat_mv)
         }
     }
     return 100;
+}
+
+/* ========================================================================== */
+/*  充電狀態                                                                    */
+/* ========================================================================== */
+// 每一筆電壓進來（usb_host = false 時）：
+//   上升 = 最新 − 窗內最低 ≥ CHG_RISE_MV；下降 = 窗內最高 − 最新 ≥ CHG_DROP_MV；兩個都成立（窗內有高有低）當成都沒有。
+//   「窗內」= 最近 CHG_WINDOW_MS 的紀錄，再加上「比窗還舊的最新一筆」（錨點）。中間隔很久沒量（休眠、跳過量測）時，
+//   錨點可能很舊，照樣拿來比：插拔造成的跳動會一直留在電壓裡，隔多久都比得出來；長時間慢慢升／降本來也代表充電／放電。
+//   1. 連續 CHG_CONFIRM_N 筆上升 → 充電中；連續 CHG_CONFIRM_N 筆下降 → 沒在充電（任何狀態都一樣）
+//   2. 都沒有時保持原本的判斷（遲滯）：
+//      充電中 → 要看到下降才改。定電壓階段、充飽還插著時電壓平平的在 4.2 V 附近，不能因為「不再上升」就改成沒在充電
+//      沒在充電 → 要看到上升才改。剛充飽拔掉的杯子 1 分鐘內會掉幾十 mV → 沒在充電，之後放著電壓也還在 4.15 V 以上，
+//               不會因為「接近 4.2 V 而且不下降」又被當成充電中（那條規則只用在還沒判斷過的時候，見 3）
+//   3. 還沒判斷過（剛開機、剛接上電池）：紀錄還不滿一個窗 → 未知；滿一個窗都沒有升降 →
+//      最新 ≥ CHG_FULL_MV → 充電中（充飽了還插著；剛拔掉的會先看到下降，不會走到這裡），否則 → 沒在充電
+//      （放電或放著不動的電池 2 分鐘內幾乎不動）。
+//      缺點：開機時已經插著牆插、還在定電流階段（120 mA 時 2 分鐘只升幾 mV）的杯子會判斷成沒在充電，
+//      直到電壓升進 4.2 V 以前都看不出來；拔掉重插一次就會看到跳動。
+//   4. 第 3 條的「≥ CHG_FULL_MV 所以充電中」沒有真正看過上升，也可能是剛充飽、開機前就拔掉的杯子：
+//      電壓掉到 CHG_FULL_EXIT_MV 以下就改成沒在充電（插著的話充電 IC 會再充，不會掉這麼低）。
+//      看過上升或 USB 主機的「充電中」不套用這條，只有看到下降才會改。
+// usb_host = true：直接充電中（紀錄照樣存）。變回 false 時回到上面的規則，從「充電中」開始：
+//   拔掉 USB → 電壓下降 → 沒在充電；改插牆插、電腦休眠但還有 5 V → 不會下降 → 維持充電中。
+// 時間倒退（呼叫端的時鐘重設）時紀錄清掉，判斷保留。
+enum {
+    CHG_SRC_NONE = 0,
+    CHG_SRC_EVIDENCE = 1,   // 看過上升或 USB 主機
+    CHG_SRC_FULL = 2,       // 只因為開機時電壓 ≥ CHG_FULL_MV
+};
+
+void cup_charge_init(cup_charge_t *st)
+{
+    memset(st, 0, sizeof(*st));
+}
+
+static void charge_remove(cup_charge_t *st, int i)
+{
+    int rest = st->n - i - 1;
+    memmove(&st->t_ms[i], &st->t_ms[i + 1], (size_t)rest * sizeof(st->t_ms[0]));
+    memmove(&st->mv[i], &st->mv[i + 1], (size_t)rest * sizeof(st->mv[0]));
+    st->n--;
+}
+
+// 加一筆紀錄；回傳紀錄是否已經涵蓋整個窗（最舊一筆至少是 CHG_WINDOW_MS 以前）
+static bool charge_push(cup_charge_t *st, int mv, uint32_t now_ms)
+{
+    if (st->n > CUP_CHARGE_HIST_N) {
+        st->n = 0;   // 不該發生（呼叫端的資料壞了）
+    }
+    if (st->n > 0 && (int32_t)(now_ms - st->t_ms[st->n - 1]) < 0) {
+        st->n = 0;   // 時間倒退：舊紀錄沒辦法比
+    }
+    // 比窗還舊的只留最新一筆（錨點）：第二舊的已經超過窗，最舊的就用不到了
+    while (st->n >= 2 && (uint32_t)(now_ms - st->t_ms[1]) >= CHG_WINDOW_MS) {
+        charge_remove(st, 0);
+    }
+    // 滿了（量得比預期密）：拿掉和前後兩筆最靠近的一筆，留下的平均分布；最舊（錨點）和最新的不動
+    if (st->n >= CUP_CHARGE_HIST_N) {
+        int best = 1;
+        uint32_t best_gap = UINT32_MAX;
+        for (int i = 1; i < st->n - 1; i++) {
+            uint32_t gap = st->t_ms[i + 1] - st->t_ms[i - 1];
+            if (gap < best_gap) {
+                best_gap = gap;
+                best = i;
+            }
+        }
+        charge_remove(st, best);
+    }
+    st->t_ms[st->n] = now_ms;
+    st->mv[st->n] = (int16_t)mv;
+    st->n++;
+    return (uint32_t)(now_ms - st->t_ms[0]) >= CHG_WINDOW_MS;
+}
+
+cup_charge_state_t cup_charge_update(cup_charge_t *st, int bat_mv, bool usb_host, uint32_t now_ms)
+{
+    if (bat_mv < CHG_NO_BATTERY_MV) {
+        cup_charge_init(st);   // 沒接電池：重新開始，接上電池後從頭判斷
+        return CUP_CHARGE_UNKNOWN;
+    }
+    if (bat_mv > CHG_MAX_MV) {
+        bat_mv = CHG_MAX_MV;
+    }
+    bool spanned = charge_push(st, bat_mv, now_ms);
+
+    if (usb_host) {
+        st->state = CUP_CHARGE_YES;
+        st->yes_src = CHG_SRC_EVIDENCE;
+        st->rise_n = 0;
+        st->drop_n = 0;
+        return CUP_CHARGE_YES;
+    }
+
+    int lo = bat_mv, hi = bat_mv;
+    for (int i = 0; i < st->n; i++) {
+        if (st->mv[i] < lo) lo = st->mv[i];
+        if (st->mv[i] > hi) hi = st->mv[i];
+    }
+    bool rise = bat_mv - lo >= CHG_RISE_MV;
+    bool drop = hi - bat_mv >= CHG_DROP_MV;
+    if (rise && drop) {
+        rise = drop = false;   // 窗內有高有低，看不出方向
+    }
+    st->rise_n = rise ? (uint8_t)(st->rise_n < 255 ? st->rise_n + 1 : 255) : 0;
+    st->drop_n = drop ? (uint8_t)(st->drop_n < 255 ? st->drop_n + 1 : 255) : 0;
+
+    if (st->rise_n >= CHG_CONFIRM_N) {
+        st->state = CUP_CHARGE_YES;
+        st->yes_src = CHG_SRC_EVIDENCE;
+    } else if (st->drop_n >= CHG_CONFIRM_N) {
+        st->state = CUP_CHARGE_NO;
+        st->yes_src = CHG_SRC_NONE;
+    } else if (!rise && !drop) {
+        if (st->state == CUP_CHARGE_UNKNOWN && spanned) {
+            if (bat_mv >= CHG_FULL_MV) {
+                st->state = CUP_CHARGE_YES;
+                st->yes_src = CHG_SRC_FULL;
+            } else {
+                st->state = CUP_CHARGE_NO;
+            }
+        } else if (st->state == CUP_CHARGE_YES && st->yes_src == CHG_SRC_FULL && bat_mv < CHG_FULL_EXIT_MV) {
+            st->state = CUP_CHARGE_NO;
+            st->yes_src = CHG_SRC_NONE;
+        }
+    }
+    return cup_charge_get(st);
+}
+
+cup_charge_state_t cup_charge_get(const cup_charge_t *st)
+{
+    switch (st->state) {
+    case CUP_CHARGE_NO:  return CUP_CHARGE_NO;
+    case CUP_CHARGE_YES: return CUP_CHARGE_YES;
+    default:             return CUP_CHARGE_UNKNOWN;
+    }
+}
+
+uint8_t cup_charge_flags(cup_charge_state_t s)
+{
+    switch (s) {
+    case CUP_CHARGE_YES: return CUP_STATUS_FLAG_CHARGING | CUP_STATUS_FLAG_CHARGING_KNOWN;
+    case CUP_CHARGE_NO:  return CUP_STATUS_FLAG_CHARGING_KNOWN;
+    default:             return 0;
+    }
 }

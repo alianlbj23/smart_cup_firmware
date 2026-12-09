@@ -1024,8 +1024,9 @@ class App:
             self.scan_var.set(f"找到 {len(cups)} 個水杯（手機 App 連著的找不到）")
             self.log(f"[藍牙] 找到 {len(cups)} 個水杯：{', '.join(n for n, _, _ in cups)}")
         else:
-            self.scan_var.set("找不到水杯：水杯有開機嗎？手機 App 要先斷開")
-            self.log("[藍牙] 找不到水杯：水杯有開機嗎？手機 App 連著的話要先斷開")
+            self.scan_var.set("找不到水杯：拿起水杯晃一下再掃描")
+            self.log("[藍牙] 找不到水杯：拿起水杯晃一下再掃描（休眠中連著手機時不廣播）；"
+                     "韌體 0.8.x 以前一次只能連一個，手機 App 連著的話要先斷開")
         self._update_buttons()
 
     def _start_flash_ble(self, get_folder):

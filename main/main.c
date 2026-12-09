@@ -96,7 +96,7 @@
 #define DOZE_WATER_CHECK_MS     5000    // 休眠中每 5 秒量一次水位
 #define DOZE_WATER_FORCE_MS     30000   // 水位沒變也每 30 秒送一次
 #define DOZE_WATER_DELTA_PCT    1.0f    // 水位變化 ≥ 1% 就立刻送
-#define DOZE_BATTERY_MS         60000   // 休眠中每 60 秒量一次電池
+#define DOZE_BATTERY_MS         30000   // 休眠中每 30 秒量一次電池（0.9.0 起從 60 秒縮短：休眠中插上充電線，最慢約 1 分鐘判斷出充電中）
 
 // 深度睡眠（預設關閉）：打開後，休眠中「沒有 App 連線」超過 DEEP_SLEEP_AFTER_MS 就進深度睡眠，
 // 比淺眠省很多電，但 BLE 會關掉（App 要等水杯醒來再自動連回）
@@ -1211,6 +1211,42 @@ static uint32_t uptime_ms(void)
     return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
+/* -------------------------------------------------------------------------- */
+/*  電池與充電狀態（0.9.0 起）                                                  */
+/* -------------------------------------------------------------------------- */
+// 充電判斷的電壓紀錄放 RTC 記憶體：深度睡眠醒來接著用（時間用 RTC 計時器，睡著時也在走）
+static RTC_DATA_ATTR cup_charge_t s_charge;
+static cup_charge_state_t s_charge_last = CUP_CHARGE_UNKNOWN;
+static bool s_usb_host_last;
+
+// 量一次電池、更新充電判斷，電量或充電狀態有變就馬上 Notify Device Status。回傳電池電壓（讀不到 -1）。
+// XIAO ESP32-C6 的充電晶片（SGM40567）狀態腳只接到紅色 LED，ESP32 讀不到；只能用「USB 接著電腦」和電壓變化推測
+static int battery_update(void)
+{
+    int pin_mv, bat_mv;
+    bool ok = battery_read(&pin_mv, &bat_mv);
+    bool usb_host = usb_serial_jtag_is_connected();
+    s_usb_host_last = usb_host;
+    cup_charge_state_t chg = cup_charge_update(&s_charge, ok ? bat_mv : 0, usb_host, drink_log_clock_ms());
+    if (chg != s_charge_last) {
+        static const char *const k_words[] = { "未知", "沒在充電", "充電中" };
+        printf("[電池] 充電狀態：%s → %s（%d mV%s）\n", k_words[s_charge_last], k_words[chg], ok ? bat_mv : -1,
+               usb_host ? "，USB 接著電腦" : "");
+        s_charge_last = chg;
+    }
+    ble_cup_set_status(ok ? cup_battery_percent(bat_mv) : 0xFF, cup_charge_flags(chg));
+    tool_cmd_set_battery(ok ? bat_mv : -1, (uint8_t)chg);
+    return ok ? bat_mv : -1;
+}
+
+// USB 接上或拔掉電腦：馬上重量一次（不等 10 秒／30 秒的週期），充電狀態才不會慢半拍
+static void battery_check_usb(void)
+{
+    if (usb_serial_jtag_is_connected() != s_usb_host_last) {
+        battery_update();
+    }
+}
+
 // 休眠中量水位：連讀 10 筆（每筆隔 20 ms）餵給 cup_state 平均。杯子不是直立時不更新水位。
 // 直立時休眠中的讀值視為「穩定」，套用直立不動的規則（cup_state.c）：水位上升只更新基準
 // （杯子放著不動時有人倒水進去）；下降 ≥ 門檻而且連續好幾筆 → 喝水事件（用吸管喝），存 flash、有連線就送
@@ -1269,6 +1305,7 @@ static void doze_loop(uint32_t idle_ms, const cup_motion_t *last)
 
         // 休眠中也要處理事件的 ACK 與補傳（App 可能在休眠中連上）
         drink_log_poll(true);
+        ble_cup_check_idle();   // 沒人用的連線卡著時斷開，水杯才找得到
 
         // App 剛連上／訂閱：1.5 秒後補送「休眠中」、最新水位和休眠前最後的姿態，
         // App 一連上就有完整畫面（休眠中平常不送姿態）
@@ -1306,8 +1343,9 @@ static void doze_loop(uint32_t idle_ms, const cup_motion_t *last)
         }
         if (now - last_battery >= DOZE_BATTERY_MS) {
             last_battery = now;
-            int pin_mv, bat_mv;
-            ble_cup_set_battery(battery_read(&pin_mv, &bat_mv) ? cup_battery_percent(bat_mv) : 0xFF);
+            battery_update();
+        } else {
+            battery_check_usb();
         }
 #if DEEP_SLEEP_ENABLE
         if (ble_cup_state() == BLE_CUP_ADVERTISING && !usb_host_connected() && now - start >= DEEP_SLEEP_AFTER_MS) {
@@ -1451,10 +1489,11 @@ static void live_loop(void)
             }
         }
         drink_log_poll(false);
+        ble_cup_check_idle();
         if (tick % BATTERY_EVERY == 0) {
-            int pin_mv;
-            bat_mv = battery_read(&pin_mv, &bat_mv) ? bat_mv : -1;
-            ble_cup_set_battery(bat_mv < 0 ? 0xFF : cup_battery_percent(bat_mv));
+            bat_mv = battery_update();
+        } else {
+            battery_check_usb();
         }
 
         // ---- BLE 推送 ----
