@@ -155,6 +155,8 @@
                                         //   0x00 = 停止模式（多數設定只能在停止模式下修改）
                                         //   bit7:6 CL = 基準線追蹤模式、bit3:0 = 啟用電極數量
 #define MPR121_REG_SOFTRESET    0x80    // 寫入 0x63 = 軟體重置
+#define MPR121_REG_CDC0         0x5F    // 電極0 自己的充電電流（µA，0 = 用 0x5C 的全域值 16 µA）
+#define MPR121_REG_CDT01        0x6C    // 電極0、1 自己的充電時間：bit2:0 = 電極0、bit6:4 = 電極1（0 = 用 0x5D 的全域值）
 
 #define MPR121_CONFIG2_RESET    0x24    // 重置後 0x5D 的預設值
 #define MPR121_CONFIG2_RUN      0x44    // 實際使用的 0x5D：CDT=010（充電 1 µs）、SFI=00（4 次）、ESI=100（16 ms）
@@ -535,8 +537,12 @@ static const reg_val_t k_mpr121_cfg[] = {
     { MPR121_REG_NCLF, 0x01 }, { MPR121_REG_FDLF, 0x00 },
     { MPR121_REG_NHDT, 0x00 }, { MPR121_REG_NCLT, 0x00 },
     { MPR121_REG_FDLT, 0x00 },
-    // 充電時間 0.5 µs → 1 µs（取樣間隔維持 16 ms）。0x5C（充電電流 16 µA）維持重置預設值
+    // 充電時間 0.5 µs → 1 µs（取樣間隔維持 16 ms）。0x5C（全域充電電流 16 µA）維持重置預設值
     { MPR121_REG_CONFIG2, MPR121_CONFIG2_RUN },
+    // 電極0 自己用 26 µA（0.9.5）：讀值放大約 1.5 倍、空杯到滿杯差距更大，水位變化更細。
+    // 不要超過約 28：空杯讀值要留在 800 以下（MPR121 充電電壓要比 VDD 低 0.7 V 才是直線），
+    // 玻璃杯放的位置不同，空杯讀值會再高 10% 左右。電極1（杯底 RL）維持 16 µA
+    { MPR121_REG_CDC0, CUP_LEVEL_E0_CDC_UA },
 };
 
 static bool mpr121_read_filtered(uint16_t *e0, uint16_t *e1)
@@ -1211,6 +1217,25 @@ static void zero_cmd_poll(uint32_t now_ms)
     }
 }
 
+// AFE 指令（tool_cmd.c）：暫時改電極0 的充電電流／時間。MPR121 要在停止模式才能改，改完重新開始量測
+static void afe_cmd_poll(void)
+{
+    uint8_t cdc, cdt;
+    if (!s_mpr_ready || !tool_cmd_afe_requested(&cdc, &cdt)) {
+        return;
+    }
+    uint8_t cdt01 = 0;
+    esp_err_t err = reg_read(s_mpr_dev, MPR121_REG_CDT01, &cdt01, 1);
+    if (err == ESP_OK) err = reg_write(s_mpr_dev, MPR121_REG_ECR, MPR121_ECR_STOP);
+    if (err == ESP_OK) err = reg_write(s_mpr_dev, MPR121_REG_CDC0, cdc);
+    if (err == ESP_OK) err = reg_write(s_mpr_dev, MPR121_REG_CDT01, (uint8_t)((cdt01 & 0xF8) | (cdt & 0x07)));
+    esp_err_t err2 = reg_write(s_mpr_dev, MPR121_REG_ECR, MPR121_ECR_RUN_E0_E1);   // 失敗也要恢復量測
+    vTaskDelay(pdMS_TO_TICKS(50));   // 等幾個取樣週期，舊設定的讀值先過去
+    printf("[電極] AFE 指令：電極0 充電電流 %u µA、充電時間代碼 %u（0 = 全域）%s\n", cdc, cdt,
+           err == ESP_OK && err2 == ESP_OK ? "" : "，寫入失敗");
+    tool_cmd_afe_done(err == ESP_OK && err2 == ESP_OK);
+}
+
 // 開機時把「直立靜止」記成姿態零點：取 20 筆平均，傾斜超過 10° 或在晃動就不採用。
 // 0.9.4 起這只是暫時的（flash 沒有學過的零點時才用），之後第一次放著學到的會整個取代
 static void motion_zero(void)
@@ -1604,7 +1629,7 @@ static void led_on_pickup(void)
     led_status_set(LED_BLINK_RED);
 }
 
-// 休眠中量水位：連讀 10 筆（每筆隔 20 ms）餵給 cup_state 平均。杯子不是直立時不更新水位。
+// 休眠中量水位：連讀 10 筆（每筆隔 20 ms），整組夠穩定才更新水位（cup_water_add_burst）。杯子不是直立時不更新水位。
 // 直立時休眠中的讀值視為「穩定」，套用直立不動的規則（cup_state.c）：水位上升只更新基準
 // （杯子放著不動時有人倒水進去）；下降 ≥ 門檻而且連續好幾筆 → 喝水事件（用吸管喝），存 flash、有連線就送
 static void doze_measure_water(bool upright)
@@ -1612,19 +1637,19 @@ static void doze_measure_water(bool upright)
     if (!s_mpr_ready) {
         return;
     }
+    uint16_t v[10];
     int got = 0;   // 這一輪成功讀到幾筆
     for (int i = 0; i < 10; i++) {
         uint16_t e0, e1;
         if (mpr121_read_filtered(&e0, &e1)) {
-            cup_water_add_sample(e0, upright);
-            got++;
+            v[got++] = e0;
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
     float pct;
-    // 10 筆都讀到才算一筆新的量測：讀取失敗時 cup_water_get 拿到的是之前的舊值，
+    // 10 筆都讀到、而且穩定才算一筆新的量測：讀取失敗或不穩定時 cup_water_get 拿到的是之前的舊值，
     // 不能讓同一個舊值被當成「連續好幾筆都偏低」
-    if (got == 10 && upright && cup_water_get(&pct) && !cup_water_holding()) {
+    if (cup_water_add_burst(v, got, upright && got == 10) && cup_water_get(&pct)) {
         cup_event_t ev;
         // 時鐘要和 live_loop 的 cup_event_update 一樣（RTC 計時器），事件的開始時間才對得上
         if (cup_event_doze_water(pct, drink_log_clock_ms(), &ev)) {
@@ -1829,6 +1854,7 @@ static void live_loop(void)
                 zero_cmd_poll(now_ms);
             }
         }
+        afe_cmd_poll();
         if (s_mpr_ready) {
             have_e = mpr121_read_filtered(&e0, &e1);
             if (have_e) {

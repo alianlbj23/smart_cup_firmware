@@ -44,6 +44,10 @@ void tool_cmd_feed(const tool_sample_t *s);
 bool tool_cmd_zero_requested(void);
 void tool_cmd_zero_done(bool ok);
 
+// AFE 指令：主迴圈看到要求就把電極0 的充電電流／時間寫進 MPR121（要先停止量測），做完呼叫 done
+bool tool_cmd_afe_requested(uint8_t *cdc_ua, uint8_t *cdt);
+void tool_cmd_afe_done(bool ok);
+
 // 校正工具最近（TOOL_KEEPAWAKE_MS 內）有送指令：不要休眠、不要印表格
 bool tool_cmd_active(void);
 

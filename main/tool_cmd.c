@@ -39,6 +39,7 @@
 #define NVS_NS                  "cupcal"
 #define KEY_EMPTY               "e0_empty"
 #define KEY_FULL                "e0_full"
+#define KEY_CDC                 "e0_cdc"    // 校正時電極0 的充電電流（0.9.5 起；沒有這個 = 16 µA 時量的）
 
 /* ========================================================================== */
 /*  狀態                                                                        */
@@ -164,6 +165,9 @@ static esp_err_t nvs_save_cal(uint16_t empty, uint16_t full)
         err = nvs_set_u16(h, KEY_FULL, full);
     }
     if (err == ESP_OK) {
+        err = nvs_set_u8(h, KEY_CDC, CUP_LEVEL_E0_CDC_UA);
+    }
+    if (err == ESP_OK) {
         err = nvs_commit(h);
     }
     nvs_close(h);
@@ -189,13 +193,21 @@ static void load_cal(void)
 {
     nvs_handle_t h;
     uint16_t e = 0, f = 0;
+    uint8_t cdc = 16;   // 沒存這個 key = 0.9.5 以前，用全域 16 µA 量的
     bool have = false;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
         have = nvs_get_u16(h, KEY_EMPTY, &e) == ESP_OK && nvs_get_u16(h, KEY_FULL, &f) == ESP_OK;
+        (void)nvs_get_u8(h, KEY_CDC, &cdc);
         nvs_close(h);
     }
     uint16_t de, df;
     cup_water_default_calibration(&de, &df);
+    if (have && cdc != CUP_LEVEL_E0_CDC_UA) {
+        // 充電電流不同，讀值的比例整個不一樣，舊的校正值會差很多：不用，等重新校正
+        printf("[校正] flash 裡的校正值（空杯 %u、滿杯 %u）是電極0 %u µA 時量的，現在是 %u µA，不能用，"
+               "改用預設值，請重新校正\n", (unsigned)e, (unsigned)f, (unsigned)cdc, (unsigned)CUP_LEVEL_E0_CDC_UA);
+        have = false;
+    }
     if (have && cup_water_set_calibration(e, f)) {
         s_cal_from_nvs = true;
         printf("[校正] 使用 flash 裡的校正值：空杯 %u、滿杯 %u（程式預設 %u／%u）\n",
@@ -353,6 +365,63 @@ static void cmd_zero(void)
     }
 }
 
+// AFE <電流 µA> [充電時間代碼]：暫時改電極0 的充電電流（MPR121 0x5F，平常是 CUP_LEVEL_E0_CDC_UA，0 = 用全域的 16 µA）
+// 和充電時間（0x6C 低 3 bits，0 = 用全域的 1 µs；1 = 0.5 µs、2 = 1 µs、3 = 2 µs、4 = 4 µs），不存 flash，重開機就回來。
+// 用來試「空杯到滿杯讀值差多少」。主迴圈做（I2C 只有主迴圈在用）
+static volatile bool s_afe_req;
+static volatile int s_afe_result;    // 0 = 還沒好、1 = 成功、2 = 失敗
+static volatile uint8_t s_afe_cdc, s_afe_cdt;
+static volatile uint8_t s_afe_now_cdc = CUP_LEVEL_E0_CDC_UA, s_afe_now_cdt;   // 目前生效的值（主迴圈套用後更新）
+
+bool tool_cmd_afe_requested(uint8_t *cdc_ua, uint8_t *cdt)
+{
+    if (!s_afe_req) {
+        return false;
+    }
+    *cdc_ua = s_afe_cdc;
+    *cdt = s_afe_cdt;
+    return true;
+}
+
+void tool_cmd_afe_done(bool ok)
+{
+    if (ok) {
+        s_afe_now_cdc = s_afe_cdc;
+        s_afe_now_cdt = s_afe_cdt;
+    }
+    s_afe_result = ok ? 1 : 2;
+    s_afe_req = false;
+}
+
+static void reply_afe(const char *tag)
+{
+    reply("%s cdc0=%u cdt0=%u（0 = 用全域：16 µA、1 µs）", tag, (unsigned)s_afe_now_cdc, (unsigned)s_afe_now_cdt);
+}
+
+static void cmd_afe(const char *arg)
+{
+    unsigned cdc = 0, cdt = s_afe_now_cdt;
+    int n = sscanf(arg, "%u %u", &cdc, &cdt);
+    if (n < 1 || cdc > 63 || cdt > 7) {
+        reply("@ERR 用法：AFE <電流 0～63 µA> [充電時間 0～7]（0 = 用全域設定）");
+        return;
+    }
+    s_afe_cdc = (uint8_t)cdc;
+    s_afe_cdt = (uint8_t)cdt;
+    s_afe_result = 0;
+    s_afe_req = true;
+    uint32_t start = now_ms();
+    while (s_afe_result == 0 && now_ms() - start < 3000) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    s_afe_req = false;
+    if (s_afe_result == 1) {
+        reply_afe("@OK AFE");
+    } else {
+        reply("@ERR AFE 失敗（寫 MPR121 失敗或主迴圈沒回應）");
+    }
+}
+
 // LED <OFF|BLUE|GREEN|RED|YELLOW> [紅% 綠%]：測試燈號（亮燈規則下一次改變時會蓋掉）。
 // YELLOW 後面給比例 = 暫時改黃色的紅、綠比例再閃（不存 flash）
 static void cmd_led(const char *arg)
@@ -391,7 +460,8 @@ static void cmd_help(void)
            "  ZERO                 杯子直立放好後送：現在的姿態當零點（存 flash）\n"
            "  ZERO?                看目前的姿態零點、自動學過幾次\n"
            "  BOOTLOG              看最近 8 次重開機的原因和當時的電池、插電狀態\n"
-           "  LED <OFF|BLUE|GREEN|RED|YELLOW> [紅%% 綠%%]  測試燈號；YELLOW 可暫時改紅綠比例\n");
+           "  LED <OFF|BLUE|GREEN|RED|YELLOW> [紅%% 綠%%]  測試燈號；YELLOW 可暫時改紅綠比例\n"
+           "  AFE <µA> [充電時間]   暫時改電極0 的充電電流／時間（不存 flash）；AFE? 看目前的值\n");
     fflush(stdout);
     funlockfile(stdout);
 }
@@ -472,6 +542,10 @@ static void handle_line(char *line, bool from_ble)
         for (int i = 0; boot_log_format(i, b, sizeof(b)); i++) {
             reply("@BOOT %s", b);
         }
+    } else if (strcmp(line, "AFE?") == 0) {
+        reply_afe("@AFE");
+    } else if (strncmp(line, "AFE ", 4) == 0) {
+        cmd_afe(line + 4);
     } else if (strncmp(line, "LED", 3) == 0 && (line[3] == ' ' || line[3] == 0)) {
         cmd_led(line + 3);
     } else if (strcmp(line, "LIVE 1") == 0) {

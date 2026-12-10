@@ -94,8 +94,18 @@ const char *cup_zero_learn_name(cup_zero_learn_t r);
 
 const char *cup_pose_label(cup_pose_t pose);
 
-// 水位：每次讀到電極0 就呼叫；valid = 這一刻量到的值可信（cup_motion_t.water_ok）
+// 水位：每次讀到電極0 就呼叫；valid = 這一刻量到的值可信（cup_motion_t.water_ok）。
+// 收滿最近 3 秒（30 筆）而且讀值穩定才更新水位，否則保持舊值（cup_water_holding() = true）
 void cup_water_add_sample(uint16_t e0, bool valid);
+
+// 休眠中一次量好的一組讀值（例如 200 ms 內 10 筆）：這組夠穩定就更新水位並回傳 true，
+// 不穩定或 valid = false（杯子不是直立）回傳 false、水位保持舊值。也會清掉 cup_water_add_sample 的暫存
+bool cup_water_add_burst(const uint16_t *e0, int n, bool valid);
+
+// 電極0 的充電電流（µA，MPR121 0x5F）。校正值和這個綁在一起：改了電流，讀值整個放大縮小，
+// flash 裡用別的電流量的校正值就不能用（tool_cmd.c 存校正值時一起存這個數字，對不上就改用預設值）。
+// 0.9.5 從全域預設 16 µA 改成 26 µA：空杯到滿杯從約 113 變成約 164，雜訊一樣 ±1
+#define CUP_LEVEL_E0_CDC_UA     26
 
 // 水位校正值（電極0 在空杯、滿杯時的讀值）。開機時是預設值（cup_state.c 的 LEVEL_E0_*），
 // main.c 從 NVS 載入、tools/cup_tool.py 寫入時用 cup_water_set_calibration 換掉。
@@ -105,7 +115,7 @@ bool cup_water_set_calibration(uint16_t empty, uint16_t full);
 void cup_water_get_calibration(uint16_t *empty, uint16_t *full);
 void cup_water_default_calibration(uint16_t *empty, uint16_t *full);
 
-// 用目前的校正值把電極0 讀值換成水位 %（0～100，超出的截掉）
+// 用目前的校正值把電極0 讀值換成水位 %（0～100，超出的截掉；< 3% 當成空杯 0%）
 float cup_water_e0_to_pct(float e0);
 
 // 取得目前的水位 %（0～100）。開機後還沒有任何有效讀值時回傳 false。

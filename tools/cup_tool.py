@@ -48,7 +48,7 @@ MEASURE_MS = 5000
 KEEPALIVE_S = 20          # 水杯在最後一個指令 60 秒後恢復休眠，連著時每 20 秒 PING 一次
 READY_TIMEOUT_S = 15      # 打開序列埠可能讓板子重開機，開機約 5 秒後才收指令
 MIN_SPAN = 20             # 和韌體的 LEVEL_MIN_SPAN 一致
-WARN_SPAN = 60            # 空杯、滿杯差距小於這個值，大概量錯了
+WARN_SPAN = 100           # 空杯、滿杯差距小於這個值，大概量錯了（韌體 0.9.5 起電極0 用 26 µA，正常約 160；以前約 113）
 WARN_RL_DELTA = 25        # 杯底 RL 空杯→滿杯變化太小：杯子大概沒壓到保護套底部（實測壓到底約 50、沒壓到底約 10）
 WARN_NOISE = 6            # 量測期間電極0 最大－最小超過這個值：杯子在動或手太近
 WARN_STILL = 0.9          # 量測期間「直立靜止」的比例低於這個值：杯子沒放穩
@@ -883,7 +883,7 @@ class App:
         if f >= e or e - f < MIN_SPAN:
             warn.append(f"滿杯要比空杯小至少 {MIN_SPAN}（水越多讀值越小），這組值水杯不會接受")
         elif e - f < WARN_SPAN:
-            warn.append(f"空杯和滿杯只差 {e - f}，比平常（約 120～140）小很多，空杯或滿杯可能量錯了")
+            warn.append(f"空杯和滿杯只差 {e - f}，比平常（約 160）小很多，空杯或滿杯可能量錯了")
         if self.empty and self.full:
             rl = self.empty["e1"] - self.full["e1"]
             if rl < WARN_RL_DELTA:

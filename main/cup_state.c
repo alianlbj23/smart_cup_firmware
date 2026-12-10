@@ -11,13 +11,14 @@
 /* ========================================================================== */
 // 水位校正（電極0 的濾波後資料）：水越多讀值越小，兩點之間用直線換算。
 // 韌體 0.5.0 起：校正值存在 NVS（用 tools/cup_tool.py 量測並寫入，不必重新編譯），
-// NVS 沒有存過時才用這裡的預設值。
-// 預設值是 1 µs 充電時實測（2026-11-26 重新校正，杯子擦乾、壓到保護套底部）：
-// 空杯 480.2（479～481）；滿杯 = 水面和主條銅箔頂端切齊：356（355～357，連續兩次）。總變化 124
-// 水倒得比銅箔頂端高時讀值會再低（實測過 339），所以 100% 一定要用「切齊銅箔頂端」當標準
-// 注意：杯壁殘留水會讓空杯讀值低約 28；杯子沒壓到底，滿杯會少算約 10%（見 HANDOFF）
-#define LEVEL_E0_EMPTY          480     // 空杯時電極0 的讀值
-#define LEVEL_E0_FULL           356     // 滿杯（水面切齊主條頂端）時電極0 的讀值
+// NVS 沒有存過（或存的是別的充電電流量的）時才用這裡的預設值。
+// 預設值是電極0 充電 26 µA、1 µs 時實測（2026-12-10，杯子擦乾、壓到保護套底部、手放開）：
+// 空杯 704.7（704～705）；滿杯 = 水面和主條銅箔頂端切齊：541.0（540～542）。總變化 164、雜訊 ±1
+// （0.9.5 以前是 16 µA：空杯 456.6、滿杯 343.5，只差 113，見 CUP_LEVEL_E0_CDC_UA）
+// 水倒得比銅箔頂端高時讀值會再低，所以 100% 一定要用「切齊銅箔頂端」當標準
+// 注意：杯壁殘留水、手碰到杯子都會讓讀值變低；杯子沒壓到底，滿杯會少算約 10%（見 HANDOFF）
+#define LEVEL_E0_EMPTY          705     // 空杯時電極0 的讀值
+#define LEVEL_E0_FULL           541     // 滿杯（水面切齊主條頂端）時電極0 的讀值
 #define LEVEL_E0_MAX            1023    // MPR121 濾波後資料是 10 bits
 #define LEVEL_MIN_SPAN          20      // 空杯 − 滿杯至少要差這麼多才接受（雜訊約 ±1～2，太小換算會亂跳）
 
@@ -37,10 +38,20 @@
 #define MOVE_ACC_G              0.10f
 #define MOVE_HOLD_MS            500
 
-// 直立後要再靜止 1 秒，水面平穩了才採用水位讀值
+// 直立後要再靜止 1 秒，水面平穩了才開始收水位讀值
 #define WATER_SETTLE_MS         1000
-#define WATER_AVG_N             10      // 取最近 10 筆（約 1 秒）平均
-#define WATER_MIN_N             5       // 至少 5 筆才更新
+// 收滿最近 30 筆（活動中每 100 ms 一筆 → 3 秒），而且這 30 筆最大 − 最小 ≤ WATER_STABLE_RANGE 才更新水位，
+// 否則沿用舊值（保持中）。0.9.5 以前只等 1 秒、收 5 筆就更新：杯子放下時手還扶著、玻璃杯在杯套裡還沒坐穩，
+// 電極0 會從 395 慢慢爬到 467（10～15 秒），中途的讀值被當成水位，空杯會跳出 10～70%
+#define WATER_AVG_N             30
+#define WATER_STABLE_RANGE      2       // 讀值單位；靜置時雜訊 ±1（490/491 交錯），2 約等於 1.2%（空杯到滿杯 ~164）。
+                                        // 3 不夠：實機放下時有一段 463/466 交錯好幾秒（16 µA 時），會被當成穩定、算出 4%
+// 一直收不到穩定的 3 秒（雜訊特別大的杯子、一直在倒水）：連續這麼多筆都不穩定，就不管穩不穩定，
+// 照舊每筆更新（回到 0.9.5 以前的做法），免得水位永遠卡在保持中、喝水事件也跟著偵測不到
+#define WATER_UNSTABLE_MAX_N    200     // 20 秒
+// 空杯附近的死區：換算出來 < 3% 一律當 0%。玻璃杯每次放進杯套的位置不一樣，空杯讀值會差好幾個單位，
+// 放穩後量到 1～2% 的「假水位」
+#define WATER_EMPTY_DEADBAND_PCT 3.0f
 
 // 喝水／加水事件：拿起來喝／加水（和 App 的 drink_detector.dart 一致）
 #ifndef EVT_SETTLE_MS
@@ -56,7 +67,7 @@
 // 直立不動時水位下降也算喝水（韌體 0.4.0：用吸管喝，杯子放在桌上不會被拿起）。
 // 穩定期間水位比基準低 ≥ EVT_STATIC_DELTA_PCT，而且「連續 EVT_STATIC_MIN_SAMPLES 筆」又「持續
 // EVT_STATIC_HOLD_MS」都是，才產生一筆喝水事件；兩個條件都要滿足，中間有一筆回到門檻以內就重新算。
-//   活動中每 100 ms 一筆（每筆是最近 1 秒 10 個讀值的平均）→ 預設實際上是「連續 8 秒」（80 筆）
+//   活動中每 100 ms 一筆（每筆是最近 3 秒 30 個讀值的平均，不穩定時保持中、不算一筆）→ 預設實際上是「連續 8 秒」
 //   休眠中每 5 秒一筆（每筆是 200 ms 內 10 個讀值的平均）  → 預設實際上是「連續 3 筆」（跨約 10 秒）
 #ifndef EVT_STATIC_DROP_ENABLE
 #define EVT_STATIC_DROP_ENABLE  1       // 0 = 關掉，回到 0.3.0 的行為：穩定期間水位升降都只更新基準，
@@ -67,7 +78,7 @@
                                                     // 漂移造成誤判時可以單獨調大，不影響拿起來喝的偵測
 #endif
 #ifndef EVT_STATIC_HOLD_MS
-#define EVT_STATIC_HOLD_MS      8000    // 要持續多久（ms）。8 秒：水位是 1 秒的移動平均，單筆雜訊最多影響 1 秒，留 8 倍；
+#define EVT_STATIC_HOLD_MS      8000    // 要持續多久（ms）。8 秒：水位是 3 秒的移動平均，單筆雜訊最多影響 3 秒，留 2 倍多；
                                         // 又比休眠中 3 筆的跨度（約 10 秒）短一點，RTC 時鐘有 1% 誤差也不會卡在邊界多等一輪
 #endif
 #ifndef EVT_STATIC_MIN_SAMPLES
@@ -413,6 +424,7 @@ const char *cup_pose_label(cup_pose_t pose)
 /* ========================================================================== */
 static uint16_t s_buf[WATER_AVG_N];
 static int s_buf_n, s_buf_pos;
+static int s_unstable_n;   // 收滿之後連續幾筆不穩定
 // 最後一次有效的水位（電極0 平均）存在 RTC 記憶體：喚醒後杯子還沒放穩前，App 也能先拿到上次的水位。
 // 存讀值而不是 %：改校正值後，目前的水位馬上用新的校正值換算
 static RTC_DATA_ATTR bool s_have_water;
@@ -451,17 +463,43 @@ void cup_water_default_calibration(uint16_t *empty, uint16_t *full)
 float cup_water_e0_to_pct(float e0)
 {
     float pct = ((float)s_cal_empty - e0) * 100.0f / (float)(s_cal_empty - s_cal_full);
-    if (pct < 0.0f) pct = 0.0f;
+    if (pct < WATER_EMPTY_DEADBAND_PCT) pct = 0.0f;
     if (pct > 100.0f) pct = 100.0f;
     return pct;
+}
+
+static void water_reset_window(void)
+{
+    s_buf_n = 0;
+    s_buf_pos = 0;
+    s_unstable_n = 0;
+}
+
+// 一組讀值夠穩定（最大 − 最小 ≤ WATER_STABLE_RANGE 或 force）就把平均存成目前的水位，否則保持舊值
+static bool water_take(const uint16_t *v, int n, bool force)
+{
+    uint32_t sum = 0;
+    uint16_t lo = v[0], hi = v[0];
+    for (int i = 0; i < n; i++) {
+        sum += v[i];
+        if (v[i] < lo) lo = v[i];
+        if (v[i] > hi) hi = v[i];
+    }
+    if (!force && hi - lo > WATER_STABLE_RANGE) {
+        s_holding = true;
+        return false;
+    }
+    s_water_e0 = (float)sum / n;
+    s_have_water = true;
+    s_holding = false;
+    return true;
 }
 
 void cup_water_add_sample(uint16_t e0, bool valid)
 {
     if (!valid) {
         // 傾斜或移動：清掉暫存，回到直立靜止後重新累積，避免混到晃動中的讀值
-        s_buf_n = 0;
-        s_buf_pos = 0;
+        water_reset_window();
         s_holding = true;
         return;
     }
@@ -470,15 +508,29 @@ void cup_water_add_sample(uint16_t e0, bool valid)
     if (s_buf_n < WATER_AVG_N) {
         s_buf_n++;
     }
-    if (s_buf_n >= WATER_MIN_N) {
-        uint32_t sum = 0;
-        for (int i = 0; i < s_buf_n; i++) {
-            sum += s_buf[i];
-        }
-        s_water_e0 = (float)sum / s_buf_n;
-        s_have_water = true;
-        s_holding = false;
+    if (s_buf_n < WATER_AVG_N) {
+        s_holding = true;   // 還沒收滿 3 秒
+        return;
     }
+    if (water_take(s_buf, s_buf_n, s_unstable_n >= WATER_UNSTABLE_MAX_N)) {
+        // 穩定（或已經放棄等穩定）：s_unstable_n 不歸零，放棄等待後就一直照舊每筆更新，直到杯子被動到
+        if (s_unstable_n < WATER_UNSTABLE_MAX_N) {
+            s_unstable_n = 0;
+        }
+    } else {
+        s_unstable_n++;
+    }
+}
+
+bool cup_water_add_burst(const uint16_t *e0, int n, bool valid)
+{
+    // 一次量好的一組讀值，自己就是一個完整的判斷窗；順便清掉活動中的暫存，喚醒後重新收 3 秒
+    water_reset_window();
+    if (!valid || n <= 0) {
+        s_holding = true;
+        return false;
+    }
+    return water_take(e0, n, false);
 }
 
 bool cup_water_get(float *pct)
