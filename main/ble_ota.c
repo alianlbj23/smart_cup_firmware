@@ -24,7 +24,6 @@
 /* ========================================================================== */
 /*  可調參數                                                                    */
 /* ========================================================================== */
-#define OTA_MIN_BATTERY         30      // 只靠電池時電量低於 30% 不更新（接著 USB 有外部供電、電量未知 0xFF 都照樣更新）
 #define OTA_QUEUE_LEN           64      // 收到還沒寫進 flash 的資料最多幾筆（每筆約 520 bytes RAM，共約 33 KB）：
                                         // 要能裝下電腦端領先的 16 KB（約 66 筆 × 249），擦 flash 時 host task 才不會被卡住
 #define OTA_QUEUE_WAIT_MS       2000    // queue 滿了 host task 最多等多久（等不到就丟掉，電腦端從回報的位置續傳）
@@ -149,12 +148,10 @@ static void on_begin(const ota_msg_t *m)
         notify(OTA_RSP_BEGIN, OTA_ERR_SIZE, (uint32_t)next->size);
         return;
     }
-    uint8_t bat = ble_cup_battery();
-    if (bat != 0xFF && bat < OTA_MIN_BATTERY && !usb_serial_jtag_is_connected()) {
-        printf("[OTA] 電量 %u%% 太低（至少 %d%%），不更新\n", bat, OTA_MIN_BATTERY);
-        notify(OTA_RSP_BEGIN, OTA_ERR_BATTERY, bat);
-        return;
-    }
+    // 0.9.4 起不檢查電量（原本只靠電池、< 30% 拒絕，太麻煩）。更新到一半沒電也不會變磚：
+    // 新韌體寫在另一個分割區，傳完、驗證過才切換開機分割區；沒切換前斷電，開機還是舊韌體
+    printf("[OTA] 開始更新（電量 %u%%%s）\n", (unsigned)ble_cup_battery(),
+           usb_serial_jtag_is_connected() || ble_cup_external_power() ? "，有外部供電" : "，只靠電池");
     // SEQUENTIAL_WRITES：邊寫邊擦，不會一開始就花好幾秒擦整個分割區
     esp_err_t err = esp_ota_begin(next, OTA_WITH_SEQUENTIAL_WRITES, &s_handle);
     if (err != ESP_OK) {

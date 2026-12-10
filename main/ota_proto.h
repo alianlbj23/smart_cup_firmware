@@ -42,7 +42,7 @@ typedef enum {
     OTA_OK          = 0,
     OTA_ERR_STATE   = 1,   // 狀態不對（沒有 BEGIN 就送資料／END、更新中又 BEGIN 不會報這個，會先取消舊的）
     OTA_ERR_SIZE    = 2,   // 大小是 0 或超過分割區
-    OTA_ERR_BATTERY = 3,   // 電量太低（只靠電池時 < 30%；接著 USB 不檢查）
+    OTA_ERR_BATTERY = 3,   // 電量太低（0.9.3 以前：只靠電池時 < 30%；0.9.4 起不再回這個）
     OTA_ERR_OFFSET  = 4,   // 資料位置不連續（u32 = 要的位置，從那裡續傳）
     OTA_ERR_IMAGE   = 5,   // 不是給這個水杯的韌體（晶片或專案名稱不對）
     OTA_ERR_FLASH   = 6,   // 寫 flash 失敗

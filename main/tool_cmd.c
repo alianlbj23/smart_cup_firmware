@@ -18,6 +18,7 @@
 #include "ble_gatt_svr.h"
 #include "drink_log.h"
 #include "led_status.h"
+#include "cup_state.h"
 #include "boot_log.h"
 
 /* ========================================================================== */
@@ -313,6 +314,45 @@ static void cmd_cal_reset(void)
     reply_cal();
 }
 
+// ZERO：杯子現在直立放好 → 當姿態零點（主迴圈做：要靜止 ≥ 1 秒，3 秒內一直在動就失敗）
+static volatile bool s_zero_req;
+static volatile int s_zero_result;   // 0 = 還沒好、1 = 成功、2 = 失敗
+
+bool tool_cmd_zero_requested(void)
+{
+    return s_zero_req;
+}
+
+void tool_cmd_zero_done(bool ok)
+{
+    s_zero_result = ok ? 1 : 2;
+    s_zero_req = false;
+}
+
+static void reply_zero(const char *tag)
+{
+    cup_zero_t z;
+    cup_motion_get_zero(&z);
+    reply("%s pitch0=%.2f roll0=%.2f gyro0=%.2f,%.2f,%.2f learn_n=%u valid=%d", tag, z.pitch0, z.roll0, z.gx0, z.gy0,
+          z.gz0, (unsigned)z.learn_n, cup_motion_has_zero() ? 1 : 0);
+}
+
+static void cmd_zero(void)
+{
+    s_zero_result = 0;
+    s_zero_req = true;
+    uint32_t start = now_ms();
+    while (s_zero_result == 0 && now_ms() - start < 4000) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    s_zero_req = false;
+    if (s_zero_result == 1) {
+        reply_zero("@OK ZERO");
+    } else {
+        reply("@ERR ZERO 失敗：杯子一直在動（要直立放好、不要碰，靜止 1 秒以上）");
+    }
+}
+
 // LED <OFF|BLUE|GREEN|RED|YELLOW> [紅% 綠%]：測試燈號（亮燈規則下一次改變時會蓋掉）。
 // YELLOW 後面給比例 = 暫時改黃色的紅、綠比例再閃（不存 flash）
 static void cmd_led(const char *arg)
@@ -348,6 +388,8 @@ static void cmd_help(void)
            "  MEASURE <毫秒>        量一段時間的電極平均（1000～30000）\n"
            "  LIVE 1 / LIVE 0      每 0.5 秒送即時讀值 / 停止\n"
            "  BATLOG <序號>        讀電池紀錄（從這個序號開始，一次最多 7 筆）\n"
+           "  ZERO                 杯子直立放好後送：現在的姿態當零點（存 flash）\n"
+           "  ZERO?                看目前的姿態零點、自動學過幾次\n"
            "  BOOTLOG              看最近 8 次重開機的原因和當時的電池、插電狀態\n"
            "  LED <OFF|BLUE|GREEN|RED|YELLOW> [紅%% 綠%%]  測試燈號；YELLOW 可暫時改紅綠比例\n");
     fflush(stdout);
@@ -420,6 +462,10 @@ static void handle_line(char *line, bool from_ble)
         cmd_cal_reset();
     } else if (strncmp(line, "MEASURE", 7) == 0) {
         cmd_measure((uint32_t)strtoul(line + 7, NULL, 10));
+    } else if (strcmp(line, "ZERO") == 0) {
+        cmd_zero();
+    } else if (strcmp(line, "ZERO?") == 0) {
+        reply_zero("@ZERO");
     } else if (strcmp(line, "BOOTLOG") == 0) {
         char b[160];
         reply("@BOOTLOG n=%d（最新在前；prev = 重開機前最後一次量到的狀態，- = 完全斷電沒留下）", boot_log_count());

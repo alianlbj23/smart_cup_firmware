@@ -51,7 +51,7 @@
 
 #define CUP_FW_MAJOR 0
 #define CUP_FW_MINOR 9
-#define CUP_FW_PATCH 3
+#define CUP_FW_PATCH 4
 
 // App 訂閱 Data Notify 後等多久才補送目前狀態與未確認的事件（太早送，App 可能還沒準備好接收而漏掉）
 #define SUBSCRIBE_RESEND_MS 1500
@@ -108,6 +108,8 @@ void ble_cup_check_idle(void);
 
 // 最後一次量到的電量 %（0xFF = 未知）
 uint8_t ble_cup_battery(void);
+// 有外部供電：Device Status byte 10 = 充電中（0.9.3 起有焊 D3 時插任何充電頭都算）。藍牙更新的電量檢查用
+bool ble_cup_external_power(void);
 
 // App 每訂閱一次 Data Notify 就加 1（主程式用來判斷「剛訂閱」，馬上補送目前狀態）
 uint32_t ble_cup_subscribe_count(void);

@@ -1136,7 +1136,83 @@ static bool imu_read_all(float acc[3], float gyro[3])
     return true;
 }
 
-// 開機時把「直立靜止」記成姿態零點：取 20 筆平均，傾斜超過 10° 或在晃動就不採用
+// ---- 姿態零點存 flash（0.9.4 起，NVS "motion"/"zero"）：自動學到或 ZERO 指令設的才存 ----
+static bool zero_nvs_load(void)
+{
+    nvs_handle_t h;
+    cup_zero_t z;
+    size_t len = sizeof(z);
+    bool ok = false;
+    if (nvs_open("motion", NVS_READONLY, &h) == ESP_OK) {
+        ok = nvs_get_blob(h, "zero", &z, &len) == ESP_OK && len == sizeof(z) && z.learn_n > 0;
+        nvs_close(h);
+    }
+    if (ok) {
+        cup_motion_load_zero(&z);
+        printf("  姿態零點：用 flash 存的（pitch %.1f°、roll %.1f°，學過 %u 次）\n", z.pitch0, z.roll0,
+               (unsigned)z.learn_n);
+    }
+    return ok;
+}
+
+static void zero_nvs_save(void)
+{
+    cup_zero_t z;
+    cup_motion_get_zero(&z);
+    nvs_handle_t h;
+    if (nvs_open("motion", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_blob(h, "zero", &z, sizeof(z));
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+// 進休眠時：用這次靜止的平均重力方向學零點（杯子靜靜放著幾乎一定是直立的），學到就存 flash
+static void zero_learn_on_rest(void)
+{
+    cup_zero_t before, after;
+    cup_motion_get_zero(&before);
+    float dev = 0.0f;
+    int n = cup_motion_still_samples();
+    cup_zero_learn_t r = cup_motion_learn_zero(&dev);
+    if (r != CUP_ZERO_LEARNED) {
+        printf("[姿態] 這次不學零點：%s（靜止 %d 筆、差 %.1f°）\n", cup_zero_learn_name(r), n, dev);
+        return;
+    }
+    cup_motion_get_zero(&after);
+    zero_nvs_save();
+    printf("[姿態] 學零點（第 %u 次）：這次放著和零點差 %.1f° → 零點 pitch %.1f°→%.1f°、roll %.1f°→%.1f°（已存 flash）\n",
+           (unsigned)after.learn_n, dev, before.pitch0, after.pitch0, before.roll0, after.roll0);
+}
+
+// ZERO 指令（校正工具）：主迴圈每一輪看一次，杯子靜止 ≥ 1 秒就把現在的姿態當零點；3 秒內一直在動就失敗
+static void zero_cmd_poll(uint32_t now_ms)
+{
+    static uint32_t req_at;
+    static bool busy;
+    if (!tool_cmd_zero_requested()) {
+        busy = false;
+        return;
+    }
+    if (!busy) {
+        busy = true;
+        req_at = now_ms;
+    }
+    if (cup_motion_force_zero()) {
+        zero_nvs_save();
+        cup_zero_t z;
+        cup_motion_get_zero(&z);
+        printf("[姿態] ZERO 指令：現在的姿態當零點（pitch %.1f°、roll %.1f°，已存 flash）\n", z.pitch0, z.roll0);
+        tool_cmd_zero_done(true);
+        busy = false;
+    } else if (now_ms - req_at > 3000) {
+        tool_cmd_zero_done(false);
+        busy = false;
+    }
+}
+
+// 開機時把「直立靜止」記成姿態零點：取 20 筆平均，傾斜超過 10° 或在晃動就不採用。
+// 0.9.4 起這只是暫時的（flash 沒有學過的零點時才用），之後第一次放著學到的會整個取代
 static void motion_zero(void)
 {
     if (!s_imu_ready) {
@@ -1750,6 +1826,7 @@ static void live_loop(void)
             if (imu_read_all(acc, gyro)) {
                 cup_motion_update(acc[0], acc[1], acc[2], gyro[0], gyro[1], gyro[2], now_ms, &motion);
                 have_motion = true;
+                zero_cmd_poll(now_ms);
             }
         }
         if (s_mpr_ready) {
@@ -1826,6 +1903,7 @@ static void live_loop(void)
         if (have_motion) {   // 沒有 IMU（休眠後叫不醒）時不休眠
             // 校正工具連著、藍牙更新韌體中都不休眠
             if (idle_ms >= DOZE_IDLE_MS && !tool_cmd_active() && !ble_ota_active()) {
+                zero_learn_on_rest();          // 靜靜放著 30 秒：學姿態零點
                 doze_loop(idle_ms, &motion);   // 杯子被拿起才返回
                 // 回到即時量測：重新開始計時，馬上補送一次姿態與水位
                 tick = 0;
@@ -2047,7 +2125,9 @@ void app_main(void)
     // 姿態零點：冷開機時杯子應該直立放在桌上。從休眠醒來時沿用 RTC 記憶體裡的零點
     //（醒來時杯子可能拿在手上，不能重新歸零）
     if (!s_woke_from_sleep || !cup_motion_has_zero()) {
-        motion_zero();
+        if (!zero_nvs_load()) {   // 0.9.4 起：先用 flash 存的（放著時學到的），沒有才用開機這一刻
+            motion_zero();
+        }
     }
 
 #if CONFIG_PM_ENABLE

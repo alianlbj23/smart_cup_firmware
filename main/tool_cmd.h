@@ -40,6 +40,10 @@ typedef struct {
 // live_loop 每一輪呼叫：更新即時資料；工具寫入的新校正值也在這裡（主迴圈的 task）套用
 void tool_cmd_feed(const tool_sample_t *s);
 
+// ZERO 指令（0.9.4 起）：主迴圈每一輪問一次有沒有要求，做完（或放棄）呼叫 tool_cmd_zero_done
+bool tool_cmd_zero_requested(void);
+void tool_cmd_zero_done(bool ok);
+
 // 校正工具最近（TOOL_KEEPAWAKE_MS 內）有送指令：不要休眠、不要印表格
 bool tool_cmd_active(void);
 

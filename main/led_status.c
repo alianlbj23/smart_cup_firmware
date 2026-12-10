@@ -12,6 +12,7 @@
 
 #include <stdint.h>
 
+#include "esp_attr.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/ledc.h"
@@ -116,8 +117,11 @@ static uint32_t blue_max_duty(void)
     return pct_to_duty(LED_BLUE_MAX_PCT);
 }
 
-// 硬體漸變做完一段（中斷裡）：通知 task 接著做下一段
-static bool on_fade_end(const ledc_cb_param_t *param, void *user_arg)
+// 硬體漸變做完一段（中斷裡）：通知 task 接著做下一段。
+// 一定要 IRAM_ATTR：LEDC 的漸變中斷固定放 IRAM（ESP_INTR_FLAG_IRAM），寫 flash（藍牙更新韌體、存 NVS）時
+// flash 快取關掉，中斷照樣會進來；這個 callback 放在 flash 就會 Cache error 當機
+// （0.9.3 實測：充電中藍色呼吸燈亮著時藍牙更新，每次在 16% 左右 PANIC）
+static IRAM_ATTR bool on_fade_end(const ledc_cb_param_t *param, void *user_arg)
 {
     (void)user_arg;
     BaseType_t woken = pdFALSE;

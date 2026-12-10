@@ -29,3 +29,10 @@ echo "=== cup_charge ==="
 cc -std=c11 -Wall -Wextra -Werror -O1 -I stub -I ../../main \
    ../../main/cup_state.c test_cup_charge.c -lm -o build/test_cup_charge
 ./build/test_cup_charge
+
+# 姿態零點自動學習（0.9.4）
+echo
+echo "=== cup_zero ==="
+cc -std=c11 -Wall -Wextra -Werror -O1 -I stub -I ../../main \
+   ../../main/cup_state.c test_cup_zero.c -lm -o build/test_cup_zero
+./build/test_cup_zero

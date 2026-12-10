@@ -155,6 +155,14 @@
 static RTC_DATA_ATTR float s_pitch0, s_roll0;        // 開機零點（度）
 static RTC_DATA_ATTR float s_gx0, s_gy0, s_gz0;      // 陀螺儀偏移（度/秒）
 static RTC_DATA_ATTR bool s_zero_valid;
+static RTC_DATA_ATTR uint16_t s_learn_n;              // 零點學過幾次（0 = 開機時暫時記的）
+
+// 連續靜止時的累積（學零點用）
+static struct {
+    int n;
+    float sa[3], sg[3];
+    float amin[3], amax[3];
+} s_zl;
 static uint32_t s_last_move_ms;
 static bool s_have_sample;
 static cup_pose_t s_pose = CUP_POSE_UNKNOWN;
@@ -188,7 +196,146 @@ bool cup_motion_set_zero(float ax, float ay, float az, float gx, float gy, float
     s_gy0 = gy;
     s_gz0 = gz;
     s_zero_valid = true;
+    s_learn_n = 0;   // 開機時記的只是暫時的：之後第一次放著學到的會整個取代
     return true;
+}
+
+static void still_reset(void)
+{
+    s_zl.n = 0;
+}
+
+static void still_add(float ax, float ay, float az, float gx, float gy, float gz)
+{
+    if (s_zl.n >= CUP_ZL_MAX_N) {
+        return;
+    }
+    const float a[3] = { ax, ay, az }, g[3] = { gx, gy, gz };
+    if (s_zl.n == 0) {
+        for (int k = 0; k < 3; k++) {
+            s_zl.sa[k] = s_zl.sg[k] = 0.0f;
+            s_zl.amin[k] = s_zl.amax[k] = a[k];
+        }
+    }
+    for (int k = 0; k < 3; k++) {
+        s_zl.sa[k] += a[k];
+        s_zl.sg[k] += g[k];
+        if (a[k] < s_zl.amin[k]) s_zl.amin[k] = a[k];
+        if (a[k] > s_zl.amax[k]) s_zl.amax[k] = a[k];
+    }
+    s_zl.n++;
+}
+
+// 靜止累積的平均；range_ok = 每軸變動 ≤ range_g 而且重力大小接近 1 g
+static bool still_mean(float range_g, float a[3], float g[3])
+{
+    bool ok = true;
+    for (int k = 0; k < 3; k++) {
+        a[k] = s_zl.sa[k] / (float)s_zl.n;
+        g[k] = s_zl.sg[k] / (float)s_zl.n;
+        if (s_zl.amax[k] - s_zl.amin[k] > range_g) {
+            ok = false;
+        }
+    }
+    float total = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    return ok && fabsf(total - 1.0f) <= CUP_ZL_TOTAL_G;
+}
+
+static float tilt_of(float pitch, float roll)
+{
+    float c = cosf(pitch / RAD_TO_DEG_F) * cosf(roll / RAD_TO_DEG_F);
+    return acosf(fminf(1.0f, fmaxf(-1.0f, c))) * RAD_TO_DEG_F;
+}
+
+void cup_motion_get_zero(cup_zero_t *z)
+{
+    z->pitch0 = s_pitch0;
+    z->roll0 = s_roll0;
+    z->gx0 = s_gx0;
+    z->gy0 = s_gy0;
+    z->gz0 = s_gz0;
+    z->learn_n = s_zero_valid ? s_learn_n : 0;
+}
+
+void cup_motion_load_zero(const cup_zero_t *z)
+{
+    s_pitch0 = z->pitch0;
+    s_roll0 = z->roll0;
+    s_gx0 = z->gx0;
+    s_gy0 = z->gy0;
+    s_gz0 = z->gz0;
+    s_learn_n = z->learn_n;
+    s_zero_valid = z->learn_n > 0;
+    still_reset();
+}
+
+cup_zero_learn_t cup_motion_learn_zero(float *dev_deg)
+{
+    if (dev_deg) {
+        *dev_deg = 0.0f;
+    }
+    if (s_zl.n < CUP_ZL_MIN_N) {
+        return CUP_ZERO_SKIP_SHORT;
+    }
+    float a[3], g[3];
+    if (!still_mean(CUP_ZL_RANGE_G, a, g)) {
+        return CUP_ZERO_SKIP_UNSTEADY;
+    }
+    float p, r;
+    raw_angles(a[0], a[1], a[2], &p, &r);
+    bool learned = s_zero_valid && s_learn_n > 0;
+    float dev = learned ? tilt_of(p - s_pitch0, wrap180(r - s_roll0)) : tilt_of(p, r);
+    if (dev_deg) {
+        *dev_deg = dev;
+    }
+    if (dev > (learned ? CUP_ZL_MAX_DEV_DEG : ZERO_MAX_TILT_DEG)) {
+        return CUP_ZERO_SKIP_TILTED;
+    }
+    // 前幾次用平均（1、1/2、1/3、1/4），之後固定往新量測靠 CUP_ZL_ALPHA
+    float alpha = !learned ? 1.0f : (s_learn_n < 4 ? 1.0f / (float)(s_learn_n + 1) : CUP_ZL_ALPHA);
+    s_pitch0 += alpha * (p - s_pitch0);
+    s_roll0 = wrap180(s_roll0 + alpha * wrap180(r - s_roll0));
+    s_gx0 += alpha * (g[0] - s_gx0);
+    s_gy0 += alpha * (g[1] - s_gy0);
+    s_gz0 += alpha * (g[2] - s_gz0);
+    s_zero_valid = true;
+    s_learn_n = learned ? (uint16_t)(s_learn_n < 60000 ? s_learn_n + 1 : s_learn_n) : 1;
+    still_reset();
+    return CUP_ZERO_LEARNED;
+}
+
+bool cup_motion_force_zero(void)
+{
+    float a[3], g[3];
+    if (s_zl.n < CUP_ZL_FORCE_MIN_N || !still_mean(2.0f * CUP_ZL_RANGE_G, a, g)) {
+        return false;
+    }
+    raw_angles(a[0], a[1], a[2], &s_pitch0, &s_roll0);
+    s_gx0 = g[0];
+    s_gy0 = g[1];
+    s_gz0 = g[2];
+    s_zero_valid = true;
+    if (s_learn_n < CUP_ZL_FORCE_TRUST) {
+        s_learn_n = CUP_ZL_FORCE_TRUST;
+    }
+    still_reset();
+    return true;
+}
+
+int cup_motion_still_samples(void)
+{
+    return s_zl.n;
+}
+
+const char *cup_zero_learn_name(cup_zero_learn_t r)
+{
+    switch (r) {
+    case CUP_ZERO_LEARNED:       return "已學";
+    case CUP_ZERO_SKIP_SHORT:    return "靜止不夠久";
+    case CUP_ZERO_SKIP_UNSTEADY: return "讀值不穩";
+    case CUP_ZERO_SKIP_TILTED:   return "和零點差太多";
+    default:                     return "?";
+    }
 }
 
 bool cup_motion_has_zero(void)
@@ -213,6 +360,9 @@ void cup_motion_update(float ax, float ay, float az, float gx, float gy, float g
     if (!s_have_sample || gyro > MOVE_GYRO_DPS || fabsf(total - 1.0f) > MOVE_ACC_G) {
         s_last_move_ms = now_ms;
         s_have_sample = true;
+        still_reset();   // 動了：學零點的累積重來
+    } else {
+        still_add(ax, ay, az, gx, gy, gz);
     }
     uint32_t still_ms = now_ms - s_last_move_ms;
     bool moving = still_ms < MOVE_HOLD_MS;
@@ -244,6 +394,7 @@ void cup_motion_mark_moving(uint32_t now_ms)
 {
     s_last_move_ms = now_ms;
     s_have_sample = true;
+    still_reset();
 }
 
 const char *cup_pose_label(cup_pose_t pose)

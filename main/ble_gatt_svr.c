@@ -783,6 +783,12 @@ uint8_t ble_cup_battery(void)
     return s_battery;
 }
 
+bool ble_cup_external_power(void)
+{
+    uint8_t f = s_status_flags;
+    return (f & CUP_STATUS_FLAG_CHARGING_KNOWN) && (f & CUP_STATUS_FLAG_CHARGING);
+}
+
 void ble_cup_set_low_power(bool on)
 {
     if (s_low_power == on) {

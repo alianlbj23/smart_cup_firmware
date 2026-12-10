@@ -51,6 +51,47 @@ void cup_motion_update(float ax, float ay, float az, float gx, float gy, float g
 // 從休眠醒來時呼叫：把「最後一次移動」設成現在，避免醒來後馬上又因為「已靜止很久」睡回去
 void cup_motion_mark_moving(uint32_t now_ms);
 
+// ---- 姿態零點自動學習（0.9.4 起）----
+// 零點補的是「IMU 裝在杯子裡歪了幾度」（固定的，不會漂移），問題只在「什麼時候記」：
+// 開機那一刻杯子可能拿在手上。所以每次杯子靜靜放著要進休眠時，用這段時間的平均重力方向學零點：
+//   - 學過的零點存 flash，開機直接用（開機時記的只是暫時的，learn_n = 0）
+//   - 靜止夠久（CUP_ZL_MIN_N 筆）、讀值很穩、而且和目前零點差 ≤ CUP_ZL_MAX_DEV_DEG 才學
+//     （還沒學過時：原始傾斜 ≤ 10°，和開機規則一樣）
+//   - 每次只往新的量測靠一點（前幾次平均、之後 20%），偶爾斜靠著放影響很小
+//   - 零點差太多（IMU 被碰歪、零點記錯超過 8°）自動學不回來 → 用 ZERO 指令
+typedef struct {
+    float pitch0, roll0;    // 零點（度）
+    float gx0, gy0, gz0;    // 陀螺儀偏移（度/秒）
+    uint16_t learn_n;       // 學過幾次；0 = 開機時暫時記的（或沒有）
+} cup_zero_t;
+
+typedef enum {
+    CUP_ZERO_LEARNED = 0,
+    CUP_ZERO_SKIP_SHORT,    // 靜止的紀錄不夠多
+    CUP_ZERO_SKIP_UNSTEADY, // 讀值不穩（桌子在震、不是放著）
+    CUP_ZERO_SKIP_TILTED,   // 和目前零點差太多（斜靠著、倒放）
+} cup_zero_learn_t;
+
+#define CUP_ZL_MIN_N            100     // 至少靜止這麼多筆（主迴圈 100 ms 一筆 = 10 秒）
+#define CUP_ZL_MAX_N            600     // 最多累積這麼多筆
+#define CUP_ZL_RANGE_G          0.03f   // 每軸最大 − 最小 ≤ 這個
+#define CUP_ZL_TOTAL_G          0.05f   // 平均重力大小和 1 g 差 ≤ 這個
+#define CUP_ZL_MAX_DEV_DEG      8.0f    // 學過之後：和目前零點差 ≤ 這個才學
+#define CUP_ZL_ALPHA            0.2f    // 學過 4 次之後每次往新量測靠多少
+#define CUP_ZL_FORCE_MIN_N      10      // ZERO 指令：至少靜止這麼多筆（約 1 秒）
+#define CUP_ZL_FORCE_TRUST      4       // ZERO 指令之後當成學過這麼多次（之後只會慢慢調）
+
+void cup_motion_get_zero(cup_zero_t *z);
+// 從 flash 讀回來的零點（learn_n = 0 → 當成沒有零點）；也會清掉靜止累積
+void cup_motion_load_zero(const cup_zero_t *z);
+// 進休眠時呼叫：用這次靜止的平均學零點。dev_deg 不是 NULL 時填這次量到的和原本零點差幾度
+cup_zero_learn_t cup_motion_learn_zero(float *dev_deg);
+// ZERO 指令：杯子現在是直立放好的，直接當零點（不管傾斜幾度，但要靜止 ≥ CUP_ZL_FORCE_MIN_N 筆）
+bool cup_motion_force_zero(void);
+// 目前連續靜止累積了幾筆
+int cup_motion_still_samples(void);
+const char *cup_zero_learn_name(cup_zero_learn_t r);
+
 const char *cup_pose_label(cup_pose_t pose);
 
 // 水位：每次讀到電極0 就呼叫；valid = 這一刻量到的值可信（cup_motion_t.water_ok）
