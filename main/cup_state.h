@@ -94,12 +94,12 @@ const char *cup_zero_learn_name(cup_zero_learn_t r);
 
 const char *cup_pose_label(cup_pose_t pose);
 
-// 水位：每次讀到電極0 就呼叫；valid = 這一刻量到的值可信（cup_motion_t.water_ok）。
-// 收滿最近 3 秒（30 筆）而且讀值穩定才更新水位，否則保持舊值（cup_water_holding() = true）
+// 水位：每次讀到電極0 就呼叫；valid = 這一刻量到的值可信（cup_motion_t.water_ok：直立、IMU 沒在動）。
+// 收滿最近 10 筆（1 秒）而且最大 − 最小 ≤ 3 就用平均更新，否則保持舊值（cup_water_holding() = true）
 void cup_water_add_sample(uint16_t e0, bool valid);
 
-// 休眠中一次量好的一組讀值（例如 200 ms 內 10 筆）：這組夠穩定就更新水位並回傳 true，
-// 不穩定或 valid = false（杯子不是直立）回傳 false、水位保持舊值。也會清掉 cup_water_add_sample 的暫存
+// 休眠中一次量好的一組讀值（例如 200 ms 內 10 筆）：夠穩定就用平均更新水位並回傳 true；
+// 不穩定或 valid = false（杯子不是直立、沒讀齊）回傳 false、水位保持舊值。也會清掉 cup_water_add_sample 的暫存
 bool cup_water_add_burst(const uint16_t *e0, int n, bool valid);
 
 // 電極0 的充電電流（µA，MPR121 0x5F）。校正值和這個綁在一起：改了電流，讀值整個放大縮小，

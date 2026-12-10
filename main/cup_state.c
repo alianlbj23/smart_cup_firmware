@@ -38,17 +38,17 @@
 #define MOVE_ACC_G              0.10f
 #define MOVE_HOLD_MS            500
 
-// 直立後要再靜止 1 秒，水面平穩了才開始收水位讀值
-#define WATER_SETTLE_MS         1000
-// 收滿最近 30 筆（活動中每 100 ms 一筆 → 3 秒），而且這 30 筆最大 − 最小 ≤ WATER_STABLE_RANGE 才更新水位，
-// 否則沿用舊值（保持中）。0.9.5 以前只等 1 秒、收 5 筆就更新：杯子放下時手還扶著、玻璃杯在杯套裡還沒坐穩，
-// 電極0 會從 395 慢慢爬到 467（10～15 秒），中途的讀值被當成水位，空杯會跳出 10～70%
-#define WATER_AVG_N             30
-#define WATER_STABLE_RANGE      2       // 讀值單位；靜置時雜訊 ±1（490/491 交錯），2 約等於 1.2%（空杯到滿杯 ~164）。
-                                        // 3 不夠：實機放下時有一段 463/466 交錯好幾秒（16 µA 時），會被當成穩定、算出 4%
-// 一直收不到穩定的 3 秒（雜訊特別大的杯子、一直在倒水）：連續這麼多筆都不穩定，就不管穩不穩定，
-// 照舊每筆更新（回到 0.9.5 以前的做法），免得水位永遠卡在保持中、喝水事件也跟著偵測不到
-#define WATER_UNSTABLE_MAX_N    200     // 20 秒
+// 水位什麼時候更新（0.9.6）：IMU 判斷直立、沒在動（移動判斷本身會延續 MOVE_HOLD_MS），
+// 而且電極0 最近 10 筆（1 秒）最大 − 最小 ≤ WATER_STABLE_RANGE（水面、手都穩了）→ 用這 10 筆的平均更新。
+// 放下後約 1.5 秒更新。不穩定時保持舊值（倒水中、水面在晃、手正在扶）。
+// 0.9.5 要靜止 1 秒後再收 3 秒、差距 ≤ 2，放下後 5～8 秒水位才變（IMU 放下時常常又判斷在動一兩下，每次都重算），太慢。
+// 0.9.4 以前只看 IMU，放下時手還扶著的讀值會被當成水位，空杯跳出 10～70%。
+// 還擋不掉的：手扶著時讀值慢慢爬（每秒變不到 WATER_STABLE_RANGE），會短暫顯示幾 %
+#define WATER_SETTLE_MS         MOVE_HOLD_MS
+#define WATER_AVG_N             10
+#define WATER_STABLE_RANGE      3       // 讀值單位；靜置時雜訊 ±1，26 µA 時 3 約等於 1.8%（空杯到滿杯 ~164）
+// 一直不穩定（雜訊特別大、一直在倒水）：連續這麼多筆都不穩定，就不管穩不穩定照常更新，免得水位卡住
+#define WATER_UNSTABLE_MAX_N    100     // 10 秒
 // 空杯附近的死區：換算出來 < 3% 一律當 0%。玻璃杯每次放進杯套的位置不一樣，空杯讀值會差好幾個單位，
 // 放穩後量到 1～2% 的「假水位」
 #define WATER_EMPTY_DEADBAND_PCT 3.0f
@@ -67,7 +67,7 @@
 // 直立不動時水位下降也算喝水（韌體 0.4.0：用吸管喝，杯子放在桌上不會被拿起）。
 // 穩定期間水位比基準低 ≥ EVT_STATIC_DELTA_PCT，而且「連續 EVT_STATIC_MIN_SAMPLES 筆」又「持續
 // EVT_STATIC_HOLD_MS」都是，才產生一筆喝水事件；兩個條件都要滿足，中間有一筆回到門檻以內就重新算。
-//   活動中每 100 ms 一筆（每筆是最近 3 秒 30 個讀值的平均，不穩定時保持中、不算一筆）→ 預設實際上是「連續 8 秒」
+//   活動中每 100 ms 一筆（每筆是最近 1 秒 10 個讀值的平均）→ 預設實際上是「連續 8 秒」（80 筆）
 //   休眠中每 5 秒一筆（每筆是 200 ms 內 10 個讀值的平均）  → 預設實際上是「連續 3 筆」（跨約 10 秒）
 #ifndef EVT_STATIC_DROP_ENABLE
 #define EVT_STATIC_DROP_ENABLE  1       // 0 = 關掉，回到 0.3.0 的行為：穩定期間水位升降都只更新基準，
@@ -78,7 +78,7 @@
                                                     // 漂移造成誤判時可以單獨調大，不影響拿起來喝的偵測
 #endif
 #ifndef EVT_STATIC_HOLD_MS
-#define EVT_STATIC_HOLD_MS      8000    // 要持續多久（ms）。8 秒：水位是 3 秒的移動平均，單筆雜訊最多影響 3 秒，留 2 倍多；
+#define EVT_STATIC_HOLD_MS      8000    // 要持續多久（ms）。8 秒：水位是 1 秒的移動平均，單筆雜訊最多影響 1 秒，留 8 倍；
                                         // 又比休眠中 3 筆的跨度（約 10 秒）短一點，RTC 時鐘有 1% 誤差也不會卡在邊界多等一輪
 #endif
 #ifndef EVT_STATIC_MIN_SAMPLES
@@ -509,11 +509,11 @@ void cup_water_add_sample(uint16_t e0, bool valid)
         s_buf_n++;
     }
     if (s_buf_n < WATER_AVG_N) {
-        s_holding = true;   // 還沒收滿 3 秒
+        s_holding = true;   // 還沒收滿 1 秒
         return;
     }
     if (water_take(s_buf, s_buf_n, s_unstable_n >= WATER_UNSTABLE_MAX_N)) {
-        // 穩定（或已經放棄等穩定）：s_unstable_n 不歸零，放棄等待後就一直照舊每筆更新，直到杯子被動到
+        // 穩定（或已經放棄等穩定）：放棄等待後就一直照常更新，直到杯子被動到
         if (s_unstable_n < WATER_UNSTABLE_MAX_N) {
             s_unstable_n = 0;
         }
@@ -524,7 +524,7 @@ void cup_water_add_sample(uint16_t e0, bool valid)
 
 bool cup_water_add_burst(const uint16_t *e0, int n, bool valid)
 {
-    // 一次量好的一組讀值，自己就是一個完整的判斷窗；順便清掉活動中的暫存，喚醒後重新收 3 秒
+    // 休眠中一次量好的一組讀值（200 ms 內 10 筆），自己就是一個判斷窗；順便清掉活動中的暫存，喚醒後重新收
     water_reset_window();
     if (!valid || n <= 0) {
         s_holding = true;

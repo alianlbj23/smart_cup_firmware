@@ -2,8 +2,8 @@
  * cup_state.c 喝水／加水事件偵測的情境測試（在電腦上跑：sh test/host/run.sh）
  *
  * 模擬 main.c live_loop 的節奏：每 100 ms 給一次姿態、移動、水位。
- * 「水位新鮮」照 cup_water_add_sample 的行為模擬：直立且靜止 1 秒後開始收，收滿 3 秒（30 筆）才有新讀值
- * （讀值不穩定時更晚，這裡假設讀值穩定）。
+ * 「水位新鮮」照 cup_water_add_sample 的行為模擬：直立且沒在動（0.5 秒）後開始收，收滿 1 秒（10 筆）就有新讀值
+ * （假設讀值穩定）。
  * 休眠（doze_loop）每 5 秒量一次水位，用 doze_sample() 模擬。
  *
  * run.sh 會編兩次：預設參數，以及 -DEVT_STATIC_DROP_ENABLE=0（關掉「直立不動時水位下降也算喝水」，
@@ -19,7 +19,7 @@
 // 要和 cup_state.c 的預設值一致（另外 EVT_STATIC_MIN_SAMPLES = 3：休眠測試裡「連續 3 筆」寫死在情境裡）
 #define STATIC_HOLD_MS      8000    // EVT_STATIC_HOLD_MS
 #define DOZE_WATER_MS       5000    // main.c 的 DOZE_WATER_CHECK_MS
-#define FRESH_AFTER_MS      3900    // WATER_SETTLE_MS 1000 + 第 30 筆在收第 1 筆後 2900 ms
+#define FRESH_AFTER_MS      1400    // WATER_SETTLE_MS 500 + 第 10 筆在收第 1 筆後 900 ms
 
 // 拿起放回結算時「下降不到門檻」之後的基準：0.4.0 起不往下跟，維持 A（小口可以累積）；
 // EVT_STATIC_DROP_ENABLE=0 時回到 0.3.0 的行為，改成 B
@@ -1009,7 +1009,8 @@ static void t_calibration(void)
     CHECK(near(cup_water_e0_to_pct(250.0f), 100.0f));   // 比滿杯還低 → 截成 100
 
     // 已經有的水位馬上用新的校正值換算（存的是讀值，不是 %）
-    for (int i = 0; i < 30; i++) {
+    cup_water_add_sample(0, false);
+    for (int i = 0; i < 10; i++) {
         cup_water_add_sample(400, true);
     }
     float pct;
@@ -1029,93 +1030,88 @@ static void t_calibration(void)
     CHECK(cup_water_set_calibration(de, df));       // 還原，免得影響其他測試
 }
 
-// 餵 n 筆同樣的讀值；回傳過程中「不是保持中」時量到的最大水位 %
-static float feed(uint16_t e0, int n, float max_seen)
+// 餵 n 筆同樣的讀值
+static void feed(uint16_t e0, int n)
 {
     for (int i = 0; i < n; i++) {
         cup_water_add_sample(e0, true);
-        float pct;
-        if (!cup_water_holding() && cup_water_get(&pct) && pct > max_seen) {
-            max_seen = pct;
-        }
     }
-    return max_seen;
 }
 
-static void t_water_stability(void)
+static void t_water_update(void)
 {
-    printf("水位：放下後讀值穩定 3 秒才更新、空杯 3%% 以內當 0（0.9.5）\n");
+    printf("水位：IMU 沒在動、電極最近 1 秒差距 ≤ 3 就更新；空杯 3%% 以內當 0（0.9.6）\n");
     uint16_t de, df;
     cup_water_default_calibration(&de, &df);
-    CHECK(cup_water_set_calibration(468, 374));     // 實機的校正值（範圍 94）
+    CHECK(cup_water_set_calibration(705, 541));     // 實機 26 µA 時的校正值（範圍 164）
     float pct;
 
-    printf("    死區：1.1%%、2.1%% → 0；3.2%% 照算\n");
-    CHECK(near(cup_water_e0_to_pct(467.0f), 0.0f));
-    CHECK(near(cup_water_e0_to_pct(466.0f), 0.0f));
-    CHECK(cup_water_e0_to_pct(465.0f) > 3.0f && cup_water_e0_to_pct(465.0f) < 3.3f);
-    CHECK(near(cup_water_e0_to_pct(421.0f), 50.0f));
+    printf("    死區：< 3%% → 0；3%% 以上照算\n");
+    CHECK(near(cup_water_e0_to_pct(704.0f), 0.0f));    // 0.6%
+    CHECK(near(cup_water_e0_to_pct(701.0f), 0.0f));    // 2.4%
+    CHECK(cup_water_e0_to_pct(700.0f) > 3.0f && cup_water_e0_to_pct(700.0f) < 3.1f);
+    CHECK(near(cup_water_e0_to_pct(623.0f), 50.0f));
 
-    printf("    空杯靜置 → 0%%；收滿 30 筆以前保持中\n");
+    printf("    放下：收滿 10 筆（1 秒）、讀值穩定就更新\n");
+    cup_water_add_sample(0, false);                 // 拿起
+    feed(623, 9);
+    CHECK(cup_water_holding());                     // 9 筆：還在保持中
+    feed(623, 1);
+    CHECK(!cup_water_holding() && cup_water_get(&pct) && near(pct, 50.0f));
     cup_water_add_sample(0, false);
-    CHECK(near(feed(467, 29, -1.0f), -1.0f));       // 29 筆：還在保持中
-    CHECK(cup_water_holding());
-    feed(467, 1, -1.0f);
+    for (int i = 0; i < 10; i++) {
+        cup_water_add_sample((uint16_t)(622 + i % 4), true);   // 雜訊 622～625（差距 3）照樣更新
+    }
+    CHECK(!cup_water_holding() && cup_water_get(&pct) && fabsf(pct - 49.4f) < 0.5f);
+
+    printf("    杯子放著倒水（讀值一直往下）→ 保持舊值；倒完 1 秒後更新\n");
+    int pour_held = 0;
+    for (int i = 0; i < 30; i++) {
+        cup_water_add_sample((uint16_t)(623 - i * 2), true);   // 每 100 ms 少 2
+        if (cup_water_holding()) pour_held++;
+    }
+    CHECK(pour_held >= 28);                         // 開始倒的前 1～2 筆還在差距 3 以內，之後都保持
+    CHECK(cup_water_get(&pct) && fabsf(pct - 49.4f) < 1.5f);
+    feed(560, 9);
+    CHECK(cup_water_holding());                     // 窗裡還有倒水中的讀值（565）
+    feed(560, 1);
+    CHECK(!cup_water_holding() && cup_water_get(&pct) && fabsf(pct - 88.4f) < 0.5f);
+
+    printf("    放下時手還扶著（讀值跳 690～705）→ 不採用，手放開穩定後 0%%\n");
+    cup_water_add_sample(0, false);
+    feed(623, 10);                                  // 先有 50%%
+    cup_water_add_sample(0, false);                 // 拿起、倒掉
+    static const uint16_t hand[] = { 690, 698, 694, 701, 696, 703, 699, 694, 700, 697, 702, 695 };
+    for (size_t i = 0; i < sizeof(hand) / sizeof(hand[0]); i++) {
+        cup_water_add_sample(hand[i], true);
+        CHECK(cup_water_holding());
+    }
+    CHECK(cup_water_get(&pct) && near(pct, 50.0f)); // App 看到的還是放下前的值
+    feed(704, 10);
     CHECK(!cup_water_holding() && cup_water_get(&pct) && near(pct, 0.0f));
 
-    // 實機記錄（2026-12-10）：空杯拿起放下，手還扶著、杯子在杯套裡還沒坐穩，電極0 395 → 467，
-    // 中間夾著幾次「移動中」。0.9.4 會報出 77%、49%、14%、10%……
-    printf("    實機放下過程 395→422→455→458→460→463→466→467：水位一直是 0%%\n");
-    cup_water_add_sample(0, false);                 // 拿起
-    float mx = -1.0f;
-    mx = feed(395, 5, mx);
-    mx = feed(422, 6, mx);
-    mx = feed(455, 6, mx);
-    mx = feed(457, 5, mx);
-    cup_water_add_sample(0, false);                 // 又動了一下
-    mx = feed(458, 11, mx);
-    mx = feed(460, 6, mx);
-    mx = feed(462, 5, mx);
-    mx = feed(458, 11, mx);
-    mx = feed(467, 11, mx);
-    mx = feed(463, 22, mx);
-    mx = feed(466, 11, mx);
-    CHECK(mx < 0.0f);                               // 整段都沒有更新過
-    CHECK(cup_water_holding());
-    CHECK(cup_water_get(&pct) && near(pct, 0.0f));  // App 看到的還是放下前的 0%
-    mx = feed(467, 40, mx);
-    CHECK(!cup_water_holding() && near(mx, 0.0f));
-
-    printf("    有水：穩定在 421（50%%）→ 50%%；雜訊 ±1 照常更新\n");
-    cup_water_add_sample(0, false);
-    for (int i = 0; i < 30; i++) {
-        cup_water_add_sample((uint16_t)(420 + i % 3), true);   // 420/421/422
-    }
-    CHECK(!cup_water_holding() && cup_water_get(&pct) && near(pct, 50.0f));
-
-    printf("    一直不穩定（400/410 交錯）：20 秒後放棄等待，照舊每筆更新\n");
+    printf("    一直不穩定（600/610 交錯）：10 秒後不等了，照常更新\n");
     cup_water_add_sample(0, false);
     int held = 0;
-    for (int i = 0; i < 400; i++) {
-        cup_water_add_sample((uint16_t)(i % 2 ? 410 : 400), true);
+    for (int i = 0; i < 200; i++) {
+        cup_water_add_sample((uint16_t)(i % 2 ? 610 : 600), true);
         if (cup_water_holding()) held++;
     }
-    CHECK(held == 30 + 200 - 1);                    // 收滿前 29 筆 + 收滿後 200 筆不穩定
-    CHECK(!cup_water_holding() && cup_water_get(&pct) && pct > 66.0f && pct < 68.0f);   // 平均 405 → 67%
+    CHECK(held == 9 + 100);                         // 收滿前 9 筆 + 收滿後 100 筆不穩定
+    CHECK(!cup_water_holding() && cup_water_get(&pct) && fabsf(pct - 61.0f) < 0.5f);   // 平均 605
 
     printf("    休眠的一組讀值：穩定才更新；不穩定、不是直立 → 保持舊值\n");
-    uint16_t ok[10] = { 421, 421, 422, 421, 421, 420, 421, 421, 421, 421 };
-    uint16_t bad[10] = { 421, 421, 421, 421, 430, 421, 421, 421, 421, 421 };
-    uint16_t empty[10] = { 467, 467, 467, 467, 467, 467, 467, 467, 467, 467 };
+    uint16_t ok[10] = { 623, 623, 624, 623, 623, 622, 623, 623, 623, 623 };
+    uint16_t bad[10] = { 623, 623, 623, 623, 640, 623, 623, 623, 623, 623 };
+    uint16_t empty[10] = { 704, 704, 704, 704, 704, 704, 704, 704, 704, 704 };
     CHECK(cup_water_add_burst(ok, 10, true) && !cup_water_holding());
     CHECK(cup_water_get(&pct) && fabsf(pct - 50.0f) < 0.5f);
     CHECK(!cup_water_add_burst(bad, 10, true) && cup_water_holding());
     CHECK(!cup_water_add_burst(empty, 10, false) && cup_water_holding());
     CHECK(cup_water_get(&pct) && fabsf(pct - 50.0f) < 0.5f);
     CHECK(cup_water_add_burst(empty, 10, true) && cup_water_get(&pct) && near(pct, 0.0f));
-    // 休眠的一組會清掉活動中的暫存：醒來後要重新收滿 30 筆
-    feed(467, 29, -1.0f);
-    CHECK(cup_water_holding());
+    feed(704, 9);
+    CHECK(cup_water_holding());                     // 休眠的一組會清掉活動中的暫存：醒來後重新收滿 10 筆
 
     cup_water_add_sample(0, false);
     CHECK(cup_water_set_calibration(de, df));       // 還原
@@ -1149,7 +1145,7 @@ int main(void)
 #endif
     t_status();
     t_calibration();
-    t_water_stability();
+    t_water_update();
     if (s_fail) {
         printf("\n%d 項失敗（共 %d 項檢查）\n", s_fail, s_checks);
         return 1;

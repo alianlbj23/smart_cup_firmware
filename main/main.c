@@ -1629,7 +1629,7 @@ static void led_on_pickup(void)
     led_status_set(LED_BLINK_RED);
 }
 
-// 休眠中量水位：連讀 10 筆（每筆隔 20 ms），整組夠穩定才更新水位（cup_water_add_burst）。杯子不是直立時不更新水位。
+// 休眠中量水位：連讀 10 筆（每筆隔 20 ms），夠穩定才用平均更新水位（cup_water_add_burst）。杯子不是直立時不更新水位。
 // 直立時休眠中的讀值視為「穩定」，套用直立不動的規則（cup_state.c）：水位上升只更新基準
 // （杯子放著不動時有人倒水進去）；下降 ≥ 門檻而且連續好幾筆 → 喝水事件（用吸管喝），存 flash、有連線就送
 static void doze_measure_water(bool upright)
