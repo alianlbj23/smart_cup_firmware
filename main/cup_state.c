@@ -541,6 +541,7 @@ static void water_reset_window(void)
 static bool s_plug_known;           // 收過插電狀態了（開機第一次只記狀態）
 static bool s_plugged, s_plug_pc;   // 目前插著線、插的是電腦
 static cup_plug_offsets_t s_plug;   // 學過的偏移
+static cup_plug_cal_t s_pcal;       // 工具量的插線校正（有的話優先，不自動學）
 static bool s_plug_new;             // 學到新的，還沒存 flash
 static int s_settle_n;              // 插拔後還要丟掉幾筆
 // 插拔前的穩定讀值：最近兩次穩定的平均（原始讀值）和它是第幾次判斷；s_try_n = 目前是第幾次判斷。
@@ -581,7 +582,37 @@ bool cup_water_plugged(void)
 
 float cup_water_correct(float raw_e0)
 {
+    if (s_plugged && s_pcal.valid) {
+        return s_pcal.e + (raw_e0 - s_pcal.ep) * (s_pcal.e - s_pcal.f) / (s_pcal.ep - s_pcal.fp);
+    }
     return raw_e0 - cup_water_plug_offset();
+}
+
+bool cup_water_plug_cal_valid(const cup_plug_cal_t *c)
+{
+    if (!c->valid) {
+        return true;
+    }
+    return c->e <= (float)LEVEL_E0_MAX && c->ep <= (float)LEVEL_E0_MAX && c->f > 0.0f && c->fp > 0.0f &&
+           c->e - c->f >= (float)LEVEL_MIN_SPAN && c->ep - c->fp >= (float)LEVEL_MIN_SPAN &&
+           fabsf(c->e - c->ep) <= 200.0f && fabsf(c->f - c->fp) <= 200.0f;
+}
+
+bool cup_water_set_plug_cal(const cup_plug_cal_t *c)
+{
+    if (!cup_water_plug_cal_valid(c)) {
+        return false;
+    }
+    s_pcal = *c;
+    if (s_pcal.valid) {
+        s_pend = false;   // 有校正就不用學
+    }
+    return true;
+}
+
+void cup_water_get_plug_cal(cup_plug_cal_t *c)
+{
+    *c = s_pcal;
 }
 
 void cup_water_set_plug(bool plugged, bool computer)
@@ -597,7 +628,7 @@ void cup_water_set_plug(bool plugged, bool computer)
     s_plug_pc = computer;
     // 插拔前的讀值：最新一次判斷之前的那次穩定
     int i = (s_raw_cnt >= 1 && s_raw_at[0] < s_try_n) ? 0 : 1;
-    s_pend = s_raw_cnt > i && s_try_n - s_raw_at[i] <= PLUG_PRE_MAX_GAP;
+    s_pend = !s_pcal.valid && s_raw_cnt > i && s_try_n - s_raw_at[i] <= PLUG_PRE_MAX_GAP;
     s_pend_pre = s_raw_v[i];
     s_pend_to_plug = plugged;
     s_pend_kind = was_kind;

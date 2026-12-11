@@ -67,6 +67,8 @@ NOT_CONNECTED = {"usb": "還沒連線。VS Code 的 monitor 要先關掉。",
 SCALE_MEASURE_MS = 3000   # 電子秤校正每一點量多久
 SCALE_STABLE = 3          # 電子秤校正：量測期間電極0 最大－最小超過這個值就自動重量（手碰到、水還在晃）
 SCALE_TRIES = 3
+WZ_PLUG_STABLE = 5        # 簡易模式插線量測：插上後讀值會慢慢爬 10 秒左右，容許差距放寬
+WZ_PLUG_TRIES = 6         # 最多重量幾次（約 20 秒）
 SCALE_MAX_PTS = 16        # 和韌體的 CUP_WATER_MAX_PTS 一致
 
 
@@ -765,6 +767,7 @@ class App:
         self.wz_btn_list: list[ttk.Button] = []
         self.wz_pts: list[dict] = []
         self.wz_full_g = 0
+        self.wz_ep = 0.0   # 插著線量的空杯
         self.wz_go("connect")
 
     def _build_scale(self, f: ttk.Frame):
@@ -1373,7 +1376,7 @@ class App:
 
     # ---------------- 燒錄 ----------------
     # ---------------- 簡易模式（一步一步的電子秤校正）----------------
-    WZ_STEPS = {"connect": 1, "empty": 2, "water": 3, "done": 4}
+    WZ_STEPS = {"connect": 1, "empty": 2, "empty_plug": 3, "water": 4, "full_plug": 5, "done": 6}
 
     def _on_adv_mode(self):
         if self.adv_mode.get():
@@ -1403,7 +1406,7 @@ class App:
     def wz_go(self, step: str):
         self.wz_cur = step
         n = self.WZ_STEPS[step]
-        self.wz_step.set(f"步驟 {n} / 4")
+        self.wz_step.set(f"步驟 {n} / {len(self.WZ_STEPS)}")
         self._wz_set_msg("")
         self.wz_input.pack_forget()
         self.wz_btns.pack_forget()
@@ -1424,9 +1427,17 @@ class App:
                              "3. 手離開杯子，也不要碰桌子。\n\n"
                              "然後按「量空杯」（大約 3 秒）。")
             self._wz_buttons(("量空杯", self.wz_empty, True))
+        elif step == "empty_plug":
+            self.wz_title.set("插上充電線，再量一次空杯")
+            self.wz_text.set("插著充電線時水杯的讀值會偏，這一步讓水杯學會修正。\n\n"
+                             "1. 拿平常充電用的線（接充電頭或電腦都可以），插上水杯。\n"
+                             "2. 杯子放回秤上，手離開杯子和線。\n\n"
+                             "然後按「量插線的空杯」。")
+            self._wz_buttons(("量插線的空杯", self.wz_empty_plug, True))
         elif step == "water":
             self.wz_title.set("一點一點加水")
-            self.wz_text.set("1. 倒一小口水進杯子（秤上大約多 20～30 克）。\n"
+            self.wz_text.set("先拔掉充電線。\n"
+                             "1. 倒一小口水進杯子（秤上大約多 20～30 克）。\n"
                              "2. 手離開杯子，等秤上的數字不動。\n"
                              "3. 把秤上的數字填到下面，按「記錄這一點」。\n\n"
                              "一直重複。等水面剛好碰到杯子外面銅片的最上緣，那一次改按「最後一點（滿杯）」。")
@@ -1436,11 +1447,18 @@ class App:
                              ("刪掉上一點", self.wz_undo, False))
             self.wz_g.set("")
             self.wz_entry.focus_set()
+        elif step == "full_plug":
+            self.wz_title.set("插上充電線，再量一次滿杯")
+            self.wz_text.set("最後一個量測。水不要動。\n\n"
+                             "1. 把充電線插上水杯。\n"
+                             "2. 手離開杯子和線。\n\n"
+                             "然後按「量插線的滿杯」，量完就會自動存進水杯。")
+            self._wz_buttons(("量插線的滿杯", self.wz_full_plug, True))
         elif step == "done":
             self.wz_title.set("完成！")
             self.wz_text.set(f"校正好了，滿杯 = {self.wz_full_g} 毫升。\n\n"
                              f"最後一步：打開手機的水杯 App →「設定」→「杯子容量」，改成 {self.wz_full_g} 毫升。\n\n"
-                             "以後插充電線時，讓杯子放著別動 5 秒，水杯會自己修正充電時的水位。")
+                             "插著充電線時，水杯也會自動換算成正確的水位。")
             self._wz_buttons(("再校正一次", lambda: self.wz_go("empty"), False),
                              ("中斷連線", self.wz_disconnect, False))
         self.wz_btns.pack(anchor="w", padx=20, pady=(14, 4))
@@ -1498,7 +1516,7 @@ class App:
                 raise CupError(f"連不上水杯（{e}）。\n手機 App 要關掉；拿起水杯搖一下，再按一次「連接水杯」。") from e
         pong = self.link.request("PING", "@PONG", timeout=4)
         fw = tuple(int(x) for x in pong.get("fw", "0.0.0").split(".")[:3])
-        if fw < (0, 9, 7):
+        if fw < (0, 9, 8):
             raise CupError("水杯裡的程式太舊，不能用這個校正。\n"
                            "請勾右上角「進階模式」→「3. 燒錄韌體」選「藍牙」→ 按「下載 GitHub 最新版並燒錄」，更新後再回來。")
         self.ui(self.wz_go, "empty")
@@ -1508,24 +1526,30 @@ class App:
             self._disconnected("已中斷連線")
         self.wz_go("connect")
 
-    def _wz_measure(self) -> dict:
-        """量一點：要藍牙、拔線；不穩定自動重量，三次都不穩就請使用者再按一次"""
-        if not self.link:
-            raise CupError("水杯沒有連著，請回到第 1 步重新連接。")
-        try:
-            self._cal_guard()
-        except CupError as e:
-            if str(e) == CAL_NEED_UNPLUG:
-                raise CupError("水杯插著充電線。請拔掉充電線，等 2 秒再按一次。") from e
-            raise
-        for i in range(SCALE_TRIES):
-            self.ui(self._wz_set_msg, f"量測中，手不要碰杯子 …（{i + 1}／{SCALE_TRIES}）", "#666")
+    def _wz_measure(self, plugged: bool = False) -> dict:
+        """量一點：要藍牙；plugged = 這一步要插著充電線（其他步驟要拔掉）。不穩定自動重量，三次都不穩就請使用者再按一次"""
+        if not isinstance(self.link, BleCupLink):
+            raise CupError("水杯沒有用藍牙連著，請回到第 1 步重新連接。")
+        need_plug = "還沒插上充電線。請把充電線插上水杯，手離開，等 2 秒再按一次。"
+        need_unplug = "水杯插著充電線。請拔掉充電線，等 2 秒再按一次。"
+        pong = self.link.request("PING", "@PONG", timeout=4)
+        if (pong.get("chg") == PLUG_CHG_YES) != plugged:
+            raise CupError(need_plug if plugged else need_unplug)
+        tries = WZ_PLUG_TRIES if plugged else SCALE_TRIES
+        stable = WZ_PLUG_STABLE if plugged else SCALE_STABLE
+        for i in range(tries):
+            wait = "插上線後讀值要幾秒才會穩定，" if plugged else ""
+            self.ui(self._wz_set_msg, f"量測中，{wait}手不要碰杯子 …（{i + 1}／{tries}）", "#666")
             d = self.link.request(f"MEASURE {SCALE_MEASURE_MS}", "@MEAS", timeout=SCALE_MEASURE_MS / 1000 + 8)
             m = {k: float(v) for k, v in d.items()}
-            if m.get("plug") == 1:
-                raise CupError("量的時候插上了充電線。請拔掉充電線，等 2 秒再按一次。")
-            if m["n"] and m["still"] >= m["n"] and m["e0max"] - m["e0min"] <= SCALE_STABLE:
+            if (m.get("plug") == 1) != plugged:
+                raise CupError(("量的時候拔掉了充電線。" + need_plug) if plugged else
+                               ("量的時候插上了充電線。" + need_unplug))
+            if m["n"] and m["still"] >= m["n"] and m["e0max"] - m["e0min"] <= stable:
                 return m
+            self.log(f"[簡易] 還不穩定：電極0 {m['e0min']:.0f}～{m['e0max']:.0f}、靜止 {m['still']:.0f}/{m['n']:.0f}")
+        if plugged and m["n"] and m["still"] >= m["n"]:
+            raise CupError("插上線後讀值還在慢慢變。杯子不要動，再等 10 秒按一次。")
         raise CupError("杯子一直在晃（手或東西碰到杯子、桌子在動，或水還在晃）。\n手離開，等 3 秒再按一次。")
 
     def wz_empty(self):
@@ -1538,8 +1562,21 @@ class App:
 
     def _wz_empty_done(self, m: dict):
         self.wz_pts = [{"g": 0.0, "e0": m["e0"], "e0min": m["e0min"], "e0max": m["e0max"], "full": False}]
+        self.wz_go("empty_plug")
+        self._wz_set_msg("空杯量好了 ✓", "#1b7f2a")
+
+    def wz_empty_plug(self):
+        self._wz_run(self._wz_empty_plug)
+
+    def _wz_empty_plug(self):
+        m = self._wz_measure(plugged=True)
+        self.log(f"[簡易] 插線空杯：電極0 {m['e0']:.1f}（沒插線 {self.wz_pts[0]['e0']:.1f}）")
+        self.ui(self._wz_empty_plug_done, m["e0"])
+
+    def _wz_empty_plug_done(self, ep: float):
+        self.wz_ep = ep
         self.wz_go("water")
-        self._wz_set_msg("空杯量好了 ✓　開始加水。", "#1b7f2a")
+        self._wz_set_msg("插線的空杯量好了 ✓　現在拔掉充電線，開始加水。", "#1b7f2a")
 
     def wz_record(self, full: bool):
         if self.wz_cur != "water" or self.busy:
@@ -1571,9 +1608,31 @@ class App:
             raise CupError("從空杯到現在，水杯都沒有感覺到水。\n請確認水有碰到杯子外面的銅片，或銅片有沒有貼好。可以按「刪掉上一點」再加點水試試。")
         if table[0][0] - table[-1][0] < MIN_SPAN:
             raise CupError("從空杯到滿杯，水杯感覺到的變化太小。\n請確認水面真的到了銅片最上緣；還不夠就再加水，再按一次「最後一點（滿杯）」。")
+        self.ui(self._wz_full_measured, pts, full_g)
+
+    def _wz_full_measured(self, pts: list[dict], full_g: int):
+        self.wz_pts = pts
+        self.wz_full_g = full_g
+        self.wz_go("full_plug")
+        self._wz_set_msg("滿杯量好了 ✓", "#1b7f2a")
+
+    def wz_full_plug(self):
+        self._wz_run(self._wz_full_plug)
+
+    def _wz_full_plug(self):
+        m = self._wz_measure(plugged=True)
+        e, f = self.wz_pts[0]["e0"], self.wz_pts[-1]["e0"]
+        ep, fp = self.wz_ep, m["e0"]
+        self.log(f"[簡易] 插線滿杯：電極0 {fp:.1f}（沒插線 {f:.1f}）；插線空杯 {ep:.1f}（沒插線 {e:.1f}）")
+        if ep - fp < MIN_SPAN or abs(e - ep) > 200 or abs(f - fp) > 200:
+            raise CupError("插著線量到的數字不合理（可能手碰到杯子或線）。\n手離開杯子和線，等 3 秒再按一次。")
+        table, full_g = scale_table(self.wz_pts)
         self.ui(self._wz_set_msg, "寫入水杯中 …", "#666")
         self._write_points(table, full_g)
-        self.ui(self._wz_finished, pts, full_g)
+        self.link.request(f"PLUGCAL {round(e * 10)} {round(f * 10)} {round(ep * 10)} {round(fp * 10)}",
+                          "@PLUG", timeout=6)
+        self.log("[簡易] 插線校正已寫入水杯")
+        self.ui(self._wz_finished, self.wz_pts, full_g)
 
     def _wz_recorded(self, pts: list[dict], g: float):
         self.wz_pts = pts

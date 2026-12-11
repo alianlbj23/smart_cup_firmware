@@ -166,6 +166,19 @@ float cup_water_plug_offset(void);
 float cup_water_correct(float raw_e0);
 bool cup_water_plugged(void);
 
+// 插線校正（0.9.8，校正工具簡易模式量的）：空杯、滿杯各量一次「沒插線」e/f 和「插著線」ep/fp。
+// 插著線時讀值用這兩點直線換回沒插線的讀值：e + (raw − ep) × (e − f) ÷ (ep − fp)，水量多少都對得上
+// （偏移會隨水量變，一個固定的數字修不準）。有這組就不用插拔時自動學的偏移
+typedef struct {
+    bool valid;
+    float e, f;         // 沒插線：空杯、滿杯
+    float ep, fp;       // 插著線：空杯、滿杯
+} cup_plug_cal_t;
+// 合理：valid = false（清掉）；或 e > f、ep > fp、兩邊都差 ≥ 20、讀值 ≤ 1023、插線前後差 ≤ 200
+bool cup_water_plug_cal_valid(const cup_plug_cal_t *c);
+bool cup_water_set_plug_cal(const cup_plug_cal_t *c);
+void cup_water_get_plug_cal(cup_plug_cal_t *c);
+
 /* ========================================================================== */
 /*  喝水／加水事件                                                              */
 /* ========================================================================== */

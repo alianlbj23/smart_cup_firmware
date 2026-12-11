@@ -91,7 +91,7 @@
 #define LED_LOW_BATT_PCT        10      // 電量 ≤ 這個 % 而且沒在充電 → 拿起杯子時閃紅燈 5 秒
 #define LED_FULL_MV             4150    // 充電中而且電池（平均）≥ 這個 → 充飽，綠燈恆亮
 #define LED_FULL_EXIT_MV        4100    // 充飽之後判斷變成「未知」（電壓平平的），電池還 ≥ 這個就維持綠燈
-#define LED_REMIND_EVERY_MS     (5u * 60u * 1000u)  // 喝水落後：每這麼久閃黃燈 2 下
+#define LED_REMIND_EVERY_MS     (3u * 60u * 1000u)  // 喝水落後：每這麼久閃黃燈 2 下
 #define FAST_TIME               0       // 1 = 測試用：喝水檢查點的時間 1 分鐘 = 1 小時（從第一次對時起加速）
 #define BATTERY_EVERY           100     // 每 10 秒量一次電池
 #define LIVE_HEADER_EVERY       20      // 每 20 行重印一次欄位標題
@@ -1649,7 +1649,7 @@ static void on_cup_event(const cup_event_t *ev)
 }
 
 typedef enum { LEDW_OFF, LEDW_CHARGING, LEDW_FULL, LEDW_REMIND } led_want_t;
-static const char *const k_led_want_words[] = { "全暗", "藍色呼吸燈", "綠燈恆亮", "黃燈每 5 分鐘閃 2 下" };
+static const char *const k_led_want_words[] = { "全暗", "藍色呼吸燈", "綠燈恆亮", "黃燈每 3 分鐘閃 2 下" };
 static led_want_t s_led_want = LEDW_OFF;
 static uint32_t s_led_last_ms;
 static bool s_led_parked;   // 已經 led_status_prepare_sleep（腳位低電位、LEDC 關掉）
@@ -1658,7 +1658,7 @@ static bool s_full_latched; // 充電中看到 ≥ LED_FULL_MV：之後判斷變
 // 主迴圈每一輪呼叫（活動中 100 ms、休眠中 250 ms）。優先順序（上面的蓋過下面的）：
 //   1. 充電中 → 藍色呼吸燈；充飽（充電中而且電池 ≥ LED_FULL_MV）→ 綠燈恆亮。休眠中也亮
 //   2. 電量 ≤ LED_LOW_BATT_PCT → 拿起杯子時閃紅燈 5 秒（led_on_pickup；閃的時候不會被 3. 蓋掉）
-//   3. 喝水落後（11:00、15:00 檢查點沒達標，19:00 以前）→ 每 5 分鐘黃燈閃 2 下，休眠中也閃，喝到達標就停
+//   3. 喝水落後（11:00、15:00 檢查點沒達標，19:00 以前）→ 每 3 分鐘黃燈閃 2 下，休眠中也閃，喝到達標就停
 //   4. 其他、休眠中 → 全暗（休眠中把腳位收起來，避免漏電）
 static void led_policy(bool dozing)
 {

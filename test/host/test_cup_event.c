@@ -1315,6 +1315,31 @@ static void t_plug_offset(void)
     CHECK(near(cup_water_plug_offset(), -12.0f));
     CHECK(near(water_pct_now(), pct650));
 
+    printf("    插線校正（工具量的兩點）：插著線的讀值照直線換回沒插線的，空杯、滿杯、中間都對\n");
+    cup_plug_cal_t pc = { .valid = true, .e = 712.0f, .f = 562.0f, .ep = 700.0f, .fp = 540.0f };
+    CHECK(cup_water_set_plug_cal(&pc));
+    cup_water_set_plug(false, false);
+    feed_e0(20, 650);
+    CHECK(near(cup_water_correct(700.0f), 700.0f));   // 沒插線：不換
+    cup_water_set_plug(true, false);
+    CHECK(near(cup_water_correct(700.0f), 712.0f));
+    CHECK(near(cup_water_correct(540.0f), 562.0f));
+    CHECK(near(cup_water_correct(620.0f), 637.0f));   // 中間：偏移 −15 → −17 照比例
+    feed_e0(20, 620);
+    CHECK(near(water_pct_now(), ((float)de - 637.0f) * 100.0f / (float)(de - df)));
+    CHECK(!cup_water_plug_learned());   // 有校正就不自動學
+    printf("    不合理的插線校正不採用（滿杯 ≥ 空杯、插線前後差太多）\n");
+    cup_plug_cal_t bad = pc;
+    bad.fp = 710.0f;
+    CHECK(!cup_water_set_plug_cal(&bad));
+    bad = pc; bad.ep = 950.0f;
+    CHECK(!cup_water_set_plug_cal(&bad));
+    CHECK(near(cup_water_correct(700.0f), 712.0f));   // 原本的還在
+    printf("    清掉插線校正 → 回到自動學的偏移\n");
+    cup_plug_cal_t clear = { 0 };
+    CHECK(cup_water_set_plug_cal(&clear));
+    CHECK(near(cup_water_correct(700.0f), 700.0f - cup_water_plug_offset()));
+
     // 後面的測試不受影響：拔掉、清掉偏移
     cup_water_set_plug(false, false);
     cup_plug_offsets_t zero = { 0 };
