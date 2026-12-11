@@ -1117,6 +1117,211 @@ static void t_water_update(void)
     CHECK(cup_water_set_calibration(de, df));       // 還原
 }
 
+static void t_water_points(void)
+{
+    printf("電子秤對照表（0.9.7）：分段直線換成 mL、%% = mL ÷ 100%% 的 mL\n");
+    float ml, pct;
+    // 上寬下窄的杯子：讀值每段差一樣，水量越往上越多
+    cup_water_pts_t p = { .n = 4, .full_ml = 260, .e0 = { 700, 650, 600, 550 }, .ml = { 0, 60, 140, 260 } };
+    CHECK(cup_water_points_valid(&p));
+    CHECK(cup_water_set_points(&p));
+
+    printf("    點上：剛好等於表裡的值\n");
+    CHECK(cup_water_e0_to_ml(650.0f, &ml) && near(ml, 60.0f));
+    CHECK(near(cup_water_e0_to_pct(600.0f), 140.0f * 100.0f / 260.0f));
+    CHECK(near(cup_water_e0_to_pct(550.0f), 100.0f));
+    printf("    兩點中間：直線內插（625 → 100 mL、575 → 200 mL）\n");
+    CHECK(cup_water_e0_to_ml(625.0f, &ml) && near(ml, 100.0f));
+    CHECK(cup_water_e0_to_ml(575.0f, &ml) && near(ml, 200.0f));
+    printf("    比空杯高 → 0；比最後一點低 → 延伸、%% 截在 100\n");
+    CHECK(cup_water_e0_to_ml(720.0f, &ml) && near(ml, 0.0f));
+    CHECK(near(cup_water_e0_to_pct(720.0f), 0.0f));
+    CHECK(cup_water_e0_to_ml(525.0f, &ml) && near(ml, 320.0f));
+    CHECK(near(cup_water_e0_to_pct(525.0f), 100.0f));
+    printf("    空杯死區照用：< 3%% 當 0（698 → 2.4 mL = 0.9%%）\n");
+    CHECK(near(cup_water_e0_to_pct(698.0f), 0.0f));
+    printf("    100%% 可以不是最後一點（倒得比銅箔頂端高也量了）\n");
+    p.full_ml = 140;
+    CHECK(cup_water_set_points(&p));
+    CHECK(near(cup_water_e0_to_pct(600.0f), 100.0f) && near(cup_water_e0_to_pct(650.0f), 60.0f * 100.0f / 140.0f));
+
+    printf("    不合理的表不採用、原本的表不變\n");
+    cup_water_pts_t bad = p;
+    bad.e0[2] = 660;                                     // 讀值沒有一路變小
+    CHECK(!cup_water_set_points(&bad));
+    bad = p; bad.ml[2] = 60;                             // 水量沒有一路變大
+    CHECK(!cup_water_set_points(&bad));
+    bad = p; bad.n = 1;                                  // 只有 1 點
+    CHECK(!cup_water_set_points(&bad));
+    bad = p; bad.n = CUP_WATER_MAX_PTS + 1;
+    CHECK(!cup_water_set_points(&bad));
+    bad = p; bad.full_ml = 300;                          // 100% 比表裡最多的還多
+    CHECK(!cup_water_set_points(&bad));
+    bad = p; bad.full_ml = 0;
+    CHECK(!cup_water_set_points(&bad));
+    cup_water_pts_t narrow = { .n = 2, .full_ml = 100, .e0 = { 700, 690 }, .ml = { 0, 100 } };   // 讀值只差 10
+    CHECK(!cup_water_set_points(&narrow));
+    CHECK(cup_water_e0_to_ml(650.0f, &ml) && near(ml, 60.0f));
+
+    printf("    清掉（n = 0）→ 回到空杯／滿杯兩點直線\n");
+    cup_water_pts_t none = { 0 };
+    CHECK(cup_water_set_points(&none));
+    CHECK(!cup_water_e0_to_ml(650.0f, &ml));
+    uint16_t e, f;
+    cup_water_get_calibration(&e, &f);
+    pct = cup_water_e0_to_pct((float)(e + f) / 2.0f);
+    CHECK(fabsf(pct - 50.0f) < 0.5f);
+}
+
+static void feed_e0(int n, uint16_t e0)
+{
+    for (int i = 0; i < n; i++) {
+        cup_water_add_sample(e0, true);
+    }
+}
+
+static float water_pct_now(void)
+{
+    float pct = -1.0f;
+    (void)cup_water_get(&pct);
+    return pct;
+}
+
+static void t_plug_offset(void)
+{
+    printf("插線偏移（0.9.8）：插拔那一下學偏移，插著線時扣掉\n");
+    uint16_t de, df;
+    cup_water_default_calibration(&de, &df);
+    CHECK(cup_water_set_calibration(de, df));
+    cup_water_pts_t none = { 0 };
+    CHECK(cup_water_set_points(&none));
+    const float pct650 = ((float)de - 650.0f) * 100.0f / (float)(de - df);
+    cup_plug_offsets_t o;
+
+    printf("    開機時就插著充電頭：用 flash 裡的偏移（−10），不學\n");
+    cup_plug_offsets_t saved = { .off = { 0.0f, -10.0f }, .have = 1u << CUP_PLUG_CHARGER };
+    cup_water_set_plug_offsets(&saved);
+    cup_water_set_plug(true, false);
+    feed_e0(20, 640);
+    CHECK(near(cup_water_plug_offset(), -10.0f));
+    CHECK(near(water_pct_now(), pct650));
+    CHECK(!cup_water_plug_learned());
+
+    printf("    拔掉（真的偏移是 −13）：讀值先跳到 653 才偵測到 → 用跳之前的 640 比，學到 −13\n");
+    cup_water_add_sample(653, true);
+    cup_water_set_plug(false, false);
+    CHECK(cup_water_holding());
+    feed_e0(10, 653);   // 剛插拔，不算
+    CHECK(cup_water_holding());
+    feed_e0(10, 653);
+    CHECK(!cup_water_holding());
+    CHECK(cup_water_plug_learned());
+    CHECK(!cup_water_plug_learned());   // 只回報一次
+    cup_water_get_plug_offsets(&o);
+    CHECK(near(o.off[CUP_PLUG_CHARGER], -13.0f));
+    CHECK(near(cup_water_plug_offset(), 0.0f));   // 拔掉了：不扣
+    CHECK(near(water_pct_now(), ((float)de - 653.0f) * 100.0f / (float)(de - df)));
+
+    printf("    插上充電頭（放著不動）：插拔前後差 −13 → 水位和拔線時一樣\n");
+    feed_e0(10, 650);
+    float before = water_pct_now();
+    cup_water_add_sample(637, true);
+    cup_water_set_plug(true, false);
+    feed_e0(10, 637);
+    CHECK(near(water_pct_now(), before));   // 還在等：保持插之前的
+    feed_e0(10, 637);
+    CHECK(cup_water_plug_learned());
+    CHECK(near(cup_water_plug_offset(), -13.0f));
+    CHECK(near(water_pct_now(), pct650));
+
+    printf("    插線時杯子晃了一下（還是直立）：放穩後照樣學（拔掉 → 學到 −13）\n");
+    feed_e0(5, 637);   // 插著放著
+    cup_motion_t mo;
+    cup_motion_update(0.0f, 0.0f, 1.0f, 0, 0, 0, 1000, &mo);   // 直立
+    CHECK(mo.pose == CUP_POSE_UPRIGHT);
+    for (int i = 0; i < 5; i++) {
+        cup_water_add_sample(650, false);   // 直立但在晃
+    }
+    cup_water_set_plug(false, false);
+    for (int i = 0; i < 5; i++) {
+        cup_water_add_sample(652, false);
+    }
+    feed_e0(20, 650);
+    CHECK(cup_water_plug_learned());
+    cup_water_get_plug_offsets(&o);
+    CHECK(near(o.off[CUP_PLUG_CHARGER], -13.0f));
+
+    printf("    插電腦，插的時候拿起來喝了（傾斜過）：不學，先借用充電頭的 −13\n");
+    feed_e0(10, 650);
+    cup_motion_update(0.7071f, 0.0f, 0.7071f, 0, 0, 0, 2000, &mo);   // 傾斜 45°
+    CHECK(mo.pose != CUP_POSE_UPRIGHT);
+    cup_water_add_sample(650, false);
+    cup_motion_update(0.0f, 0.0f, 1.0f, 0, 0, 0, 3000, &mo);
+    cup_water_set_plug(true, true);
+    feed_e0(30, 630);
+    CHECK(!cup_water_plug_learned());
+    cup_water_get_plug_offsets(&o);
+    CHECK(!(o.have & (1u << CUP_PLUG_COMPUTER)));
+    CHECK(near(cup_water_plug_offset(), -13.0f));
+    CHECK(near(water_pct_now(), ((float)de - 643.0f) * 100.0f / (float)(de - df)));
+
+    printf("    拔掉再插電腦（放著）：學到插電腦的 −20，和充電頭分開記\n");
+    cup_water_set_plug(false, false);
+    feed_e0(30, 650);
+    (void)cup_water_plug_learned();
+    cup_water_set_plug(true, false);   // D3 先變高（還沒認出電腦）
+    cup_water_set_plug(true, true);    // 下一輪 USB 才連上
+    feed_e0(20, 630);
+    CHECK(cup_water_plug_learned());
+    cup_water_get_plug_offsets(&o);
+    CHECK(near(o.off[CUP_PLUG_COMPUTER], -20.0f) && near(o.off[CUP_PLUG_CHARGER], -13.0f));
+    CHECK(near(water_pct_now(), pct650));
+
+    printf("    插著線喝水：照樣扣偏移（600 → 當成 620）\n");
+    cup_water_add_sample(600, false);
+    feed_e0(15, 600);
+    CHECK(near(water_pct_now(), ((float)de - 620.0f) * 100.0f / (float)(de - df)));
+
+    printf("    差太多（> 80，插拔時剛好在倒水）：不學\n");
+    cup_water_set_plug(false, true);
+    feed_e0(20, 500);
+    CHECK(!cup_water_plug_learned());
+    cup_water_get_plug_offsets(&o);
+    CHECK(near(o.off[CUP_PLUG_COMPUTER], -20.0f));
+
+    printf("    插拔後一直不穩定（10 秒後放棄等）：不學，用之前的\n");
+    feed_e0(20, 650);
+    (void)cup_water_plug_learned();
+    cup_water_set_plug(true, false);
+    for (int i = 0; i < 10 + 10 + 100 + 5; i++) {
+        cup_water_add_sample((i % 2) ? 630 : 644, true);
+    }
+    CHECK(!cup_water_plug_learned());
+    CHECK(near(cup_water_plug_offset(), -13.0f));
+
+    printf("    休眠中（一組一組量）：插拔後第一組不算，第二組才學\n");
+    uint16_t b650[10], b638[10];
+    for (int i = 0; i < 10; i++) { b650[i] = 650; b638[i] = 638; }
+    cup_water_set_plug(false, false);
+    CHECK(cup_water_add_burst(b650, 10, true) == false);   // 剛拔掉：第一組不算
+    CHECK(cup_water_add_burst(b650, 10, true));
+    (void)cup_water_plug_learned();
+    CHECK(cup_water_add_burst(b650, 10, true));
+    cup_water_set_plug(true, false);
+    CHECK(!cup_water_add_burst(b638, 10, true));
+    CHECK(!cup_water_plug_learned());
+    CHECK(cup_water_add_burst(b638, 10, true));
+    CHECK(cup_water_plug_learned());
+    CHECK(near(cup_water_plug_offset(), -12.0f));
+    CHECK(near(water_pct_now(), pct650));
+
+    // 後面的測試不受影響：拔掉、清掉偏移
+    cup_water_set_plug(false, false);
+    cup_plug_offsets_t zero = { 0 };
+    cup_water_set_plug_offsets(&zero);
+    cup_water_add_sample(650, false);
+}
+
 int main(void)
 {
     t_first_settle_only_baseline();
@@ -1146,6 +1351,8 @@ int main(void)
     t_status();
     t_calibration();
     t_water_update();
+    t_water_points();
+    t_plug_offset();
     if (s_fail) {
         printf("\n%d 項失敗（共 %d 項檢查）\n", s_fail, s_checks);
         return 1;

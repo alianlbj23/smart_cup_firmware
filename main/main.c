@@ -32,6 +32,7 @@
 #include "esp_timer.h"
 #include "driver/i2c_master.h"
 #include "driver/gpio.h"
+#include "esp_rom_sys.h"   // esp_rom_delay_us
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
@@ -408,9 +409,125 @@ static const char *addr_label(uint8_t addr)
     }
 }
 
+// I2C 線電位（0.9.8 起）：建立匯流排前，分別開內部下拉、內部上拉讀 SDA、SCL，找哪一條斷了。
+// 兩個模組板上都有上拉電阻（接模組的 VCC）：
+//   開下拉還是高 → 模組有電、這條線從 XIAO 到模組是通的
+//   開上拉還是低 → 有東西把線拉住：短路到 GND，或模組沒電（晶片的保護二極體把線拉到 0 V）
+static int s_line_pd[2], s_line_pu[2];   // [0] SDA、[1] SCL
+static const char *const k_line_name[2] = { "SDA(D4)", "SCL(D5)" };
+
+static void i2c_line_probe(void)
+{
+    const gpio_num_t pins[2] = { PIN_I2C_SDA, PIN_I2C_SCL };
+    for (int i = 0; i < 2; i++) {
+        gpio_config_t c = {
+            .pin_bit_mask = 1ULL << pins[i],
+            .mode = GPIO_MODE_INPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_ENABLE,
+            .intr_type = GPIO_INTR_DISABLE,
+        };
+        gpio_config(&c);
+        esp_rom_delay_us(2000);
+        s_line_pd[i] = gpio_get_level(pins[i]);
+        c.pull_up_en = GPIO_PULLUP_ENABLE;
+        c.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        gpio_config(&c);
+        esp_rom_delay_us(2000);
+        s_line_pu[i] = gpio_get_level(pins[i]);
+        gpio_reset_pin(pins[i]);
+    }
+}
+
+// I2C 卡住的解法（0.9.8 起）：ESP32 在讀感測器讀到一半時重開機（燒錄、按 Reset、USB 重設），感測器還在等
+// 下一個時脈，會一直把 SDA 拉低；感測器一直有電，重開機也解不開。SDA 低、SCL 高時自己送時脈（最多 16 個），
+// 等感測器放開 SDA，再送 STOP。回傳送了幾個時脈（0 = 不用解；-1 = 解不開，SDA 真的碰到 GND）
+static int i2c_bus_recover(void)
+{
+    if (s_line_pu[0] || !s_line_pu[1]) {
+        return 0;
+    }
+    gpio_config_t sda = {
+        .pin_bit_mask = 1ULL << PIN_I2C_SDA,
+        .mode = GPIO_MODE_INPUT_OUTPUT_OD,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config_t scl = sda;
+    scl.pin_bit_mask = 1ULL << PIN_I2C_SCL;
+    gpio_set_level(PIN_I2C_SDA, 1);
+    gpio_set_level(PIN_I2C_SCL, 1);
+    gpio_config(&sda);
+    gpio_config(&scl);
+    int clocks = 0;
+    while (clocks < 16 && !gpio_get_level(PIN_I2C_SDA)) {
+        gpio_set_level(PIN_I2C_SCL, 0);
+        esp_rom_delay_us(10);
+        gpio_set_level(PIN_I2C_SCL, 1);
+        esp_rom_delay_us(10);
+        clocks++;
+    }
+    bool freed = gpio_get_level(PIN_I2C_SDA);
+    if (freed) {   // STOP：SCL 高時 SDA 由低變高
+        gpio_set_level(PIN_I2C_SCL, 0);
+        esp_rom_delay_us(10);
+        gpio_set_level(PIN_I2C_SDA, 0);
+        esp_rom_delay_us(10);
+        gpio_set_level(PIN_I2C_SCL, 1);
+        esp_rom_delay_us(10);
+        gpio_set_level(PIN_I2C_SDA, 1);
+        esp_rom_delay_us(10);
+    }
+    gpio_reset_pin(PIN_I2C_SDA);
+    gpio_reset_pin(PIN_I2C_SCL);
+    return freed ? clocks : -1;
+}
+
+// 依線電位猜哪裡斷了（I2C 掃描失敗時加在提示裡）
+static void i2c_line_hints(test_item_t *it)
+{
+    hint_add(it, "  I2C 線電位：SDA 開下拉 %s、開上拉 %s；SCL 開下拉 %s、開上拉 %s（正常 = 四個都是高）",
+             s_line_pd[0] ? "高" : "低", s_line_pu[0] ? "高" : "低", s_line_pd[1] ? "高" : "低",
+             s_line_pu[1] ? "高" : "低");
+    bool held[2] = { !s_line_pu[0], !s_line_pu[1] };
+    bool open[2] = { s_line_pu[0] && !s_line_pd[0], s_line_pu[1] && !s_line_pd[1] };
+    if (held[0] && held[1]) {
+        hint_add(it, "  → SDA、SCL 都被拉在低電位：最可能是模組的 3V3（VCC）斷了（沒電的晶片會把線拉低），"
+                     "其次是兩條線都碰到 GND");
+    } else if (held[0] || held[1]) {
+        int i = held[0] ? 0 : 1;
+        hint_add(it, "  → %s 被拉在低電位：這條線碰到 GND（短路、焊錫橋接），或某個模組沒電", k_line_name[i]);
+    }
+    if (open[0] && open[1]) {
+        hint_add(it, "  → SDA、SCL 都看不到模組的上拉電阻：最可能是模組的 3V3（VCC）斷了，"
+                     "或 SDA、SCL 兩條都從 XIAO 斷開");
+    } else if (open[0] || open[1]) {
+        int i = open[0] ? 0 : 1;
+        hint_add(it, "  → %s 看不到模組的上拉電阻（另一條正常）：%s 這條線從 XIAO 到模組斷了", k_line_name[i],
+                 k_line_name[i]);
+    }
+    if (!held[0] && !held[1] && !open[0] && !open[1]) {
+        hint_add(it, "  → 線電位正常（3V3、SDA、SCL 應該都有接通）：檢查模組的 GND");
+    }
+}
+
 static void test_i2c_scan(void)
 {
     test_item_t *it = &s_items[IT_SCAN];
+    i2c_line_probe();
+    int pd0[2] = { s_line_pd[0], s_line_pd[1] }, pu0[2] = { s_line_pu[0], s_line_pu[1] };
+    int rec = i2c_bus_recover();
+    if (rec != 0) {
+        i2c_line_probe();   // 解完再量一次
+        printf("[I2C] 開機時 SDA 被拉在低電位（SDA 下拉%s／上拉%s、SCL 下拉%s／上拉%s）",
+               pd0[0] ? "高" : "低", pu0[0] ? "高" : "低", pd0[1] ? "高" : "低", pu0[1] ? "高" : "低");
+        if (rec > 0) {
+            printf("：送 %d 個時脈後感測器放開了 → 是 I2C 卡住（重開機時剛好在讀感測器），已自動解開，不是線斷\n", rec);
+        } else {
+            printf("：送 16 個時脈還是低 → 不是卡住，SDA 碰到 GND（短路、焊錫橋接、潮濕）\n");
+        }
+    }
 
     // 建立 I2C 主機匯流排（新版驅動）
     i2c_master_bus_config_t bus_cfg = {
@@ -485,6 +602,7 @@ static void test_i2c_scan(void)
         hint_add(it, "  · XIAO D4(GPIO22) ↔ 兩個模組的 SDA");
         hint_add(it, "  · XIAO D5(GPIO23) ↔ 兩個模組的 SCL（SDA、SCL 有沒有接反）");
         hint_add(it, "  · XIAO 3V3 ↔ 兩個模組的 VCC，XIAO GND ↔ 兩個模組的 GND");
+        i2c_line_hints(it);
     }
     if (timeout_cnt > 0) {
         hint_add(it, "%s有 %d 次逾時：SDA 或 SCL 可能短路到 GND，或兩條線互相短路",
@@ -1426,6 +1544,7 @@ static int battery_update(void)
     boot_log_note(ok ? bat_mv : -1, vbus, usb_host);     // 目前狀態放 RTC 記憶體，下次重開機看得到
     uint32_t now_ms = drink_log_clock_ms();
     cup_charge_state_t chg = cup_charge_update(&s_charge, ok ? bat_mv : 0, usb_host || vbus, s_dozing, now_ms);
+    cup_water_set_plug(usb_host || vbus, usb_host);   // 插著線時水位扣掉插線偏移（0.9.8）
     if (s_vbus_wired) {
         chg = (vbus || usb_host) ? CUP_CHARGE_YES : CUP_CHARGE_NO;   // 插著（就算充飽）= 充電中；拔掉馬上 = 沒在充電
     }

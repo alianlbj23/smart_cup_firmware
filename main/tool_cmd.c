@@ -39,7 +39,9 @@
 #define NVS_NS                  "cupcal"
 #define KEY_EMPTY               "e0_empty"
 #define KEY_FULL                "e0_full"
+#define KEY_PTS                 "pts"       // 電子秤對照表（0.9.7 起）：nvs_pts_t
 #define KEY_CDC                 "e0_cdc"    // 校正時電極0 的充電電流（0.9.5 起；沒有這個 = 16 µA 時量的）
+#define KEY_PLUG                "plugoff"   // 插線偏移（0.9.8 起）：nvs_plug_t
 
 /* ========================================================================== */
 /*  狀態                                                                        */
@@ -50,6 +52,10 @@ static tool_sample_t s_sample;
 static uint32_t s_sample_seq;           // 每 feed 一次加 1，用來判斷「有新資料」
 static bool s_pending_cal;              // 工具寫入的新校正值，等主迴圈套用
 static uint16_t s_pending_empty, s_pending_full;
+static bool s_pending_pts;              // 工具寫入（或清掉）的電子秤對照表，等主迴圈套用
+static cup_water_pts_t s_pending_pts_val;
+static cup_water_pts_t s_pts_new;       // CALP BEGIN／ADD 收集中的表
+static volatile bool s_pending_plug_reset;   // PLUG RESET：等主迴圈清掉學到的插線偏移
 static uint32_t s_applied_seq;          // 主迴圈每套用一次加 1
 
 static volatile uint32_t s_last_cmd_ms;   // 32 bits：RISC-V 上一次讀寫完成，兩個 task 不會讀到一半
@@ -124,8 +130,45 @@ static void reply_cal(void)
     uint16_t e, f, de, df;
     cup_water_get_calibration(&e, &f);
     cup_water_default_calibration(&de, &df);
-    reply("@CAL empty=%u full=%u src=%s def_empty=%u def_full=%u",
-          (unsigned)e, (unsigned)f, s_cal_from_nvs ? "nvs" : "default", (unsigned)de, (unsigned)df);
+    cup_water_pts_t p;
+    cup_water_get_points(&p);
+    reply("@CAL empty=%u full=%u src=%s def_empty=%u def_full=%u pts=%u full_ml=%u",
+          (unsigned)e, (unsigned)f, s_cal_from_nvs ? "nvs" : "default", (unsigned)de, (unsigned)df,
+          (unsigned)p.n, (unsigned)(p.n ? p.full_ml : 0));
+}
+
+static void reply_pts(void)
+{
+    cup_water_pts_t p;
+    cup_water_get_points(&p);
+    char buf[160];
+    int len = 0;
+    buf[0] = 0;
+    for (int i = 0; i < p.n && len < (int)sizeof(buf) - 12; i++) {
+        len += snprintf(buf + len, sizeof(buf) - len, "%s%u:%u", i ? "," : "", (unsigned)p.e0[i], (unsigned)p.ml[i]);
+    }
+    reply("@CALP n=%u full_ml=%u pts=%s", (unsigned)p.n, (unsigned)p.full_ml, p.n ? buf : "-");
+}
+
+// 電子秤對照表交給主迴圈套用（n = 0 = 清掉），等它套用完
+static bool apply_pts(const cup_water_pts_t *p)
+{
+    portENTER_CRITICAL(&s_lock);
+    uint32_t before = s_applied_seq;
+    s_pending_pts_val = *p;
+    s_pending_pts = true;
+    portEXIT_CRITICAL(&s_lock);
+    uint32_t start = now_ms();
+    while (now_ms() - start < TOOL_APPLY_WAIT_MS) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        portENTER_CRITICAL(&s_lock);
+        bool done = s_applied_seq != before;
+        portEXIT_CRITICAL(&s_lock);
+        if (done) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // 把新校正值交給主迴圈套用，等它套用完才回覆（主迴圈在休眠時最慢約 250 ms 醒來）
@@ -174,6 +217,73 @@ static esp_err_t nvs_save_cal(uint16_t empty, uint16_t full)
     return err;
 }
 
+// flash 裡的電子秤對照表：連同量的時候電極0 的充電電流一起存（電流不同，讀值比例整個不一樣）
+typedef struct {
+    uint8_t cdc;
+    cup_water_pts_t p;
+} nvs_pts_t;
+
+static esp_err_t nvs_save_pts(const cup_water_pts_t *p)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (p->n == 0) {
+        err = nvs_erase_key(h, KEY_PTS);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            err = ESP_OK;
+        }
+    } else {
+        nvs_pts_t v = { .cdc = CUP_LEVEL_E0_CDC_UA, .p = *p };
+        err = nvs_set_blob(h, KEY_PTS, &v, sizeof(v));
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
+}
+
+// flash 裡的插線偏移：和電極0 的充電電流一起存（電流不同，偏移也整個不一樣）
+typedef struct {
+    uint8_t cdc;
+    cup_plug_offsets_t o;
+} nvs_plug_t;
+
+static esp_err_t nvs_save_plug(const cup_plug_offsets_t *o)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (o->have == 0) {
+        err = nvs_erase_key(h, KEY_PLUG);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            err = ESP_OK;
+        }
+    } else {
+        nvs_plug_t v = { .cdc = CUP_LEVEL_E0_CDC_UA, .o = *o };
+        err = nvs_set_blob(h, KEY_PLUG, &v, sizeof(v));
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
+}
+
+static void plug_off_text(char *buf, size_t len, const cup_plug_offsets_t *o, int k)
+{
+    if (o->have & (1u << k)) {
+        snprintf(buf, len, "%.1f", (double)o->off[k]);
+    } else {
+        snprintf(buf, len, "-");
+    }
+}
+
 static esp_err_t nvs_clear_cal(void)
 {
     nvs_handle_t h;
@@ -207,6 +317,34 @@ static void load_cal(void)
         printf("[校正] flash 裡的校正值（空杯 %u、滿杯 %u）是電極0 %u µA 時量的，現在是 %u µA，不能用，"
                "改用預設值，請重新校正\n", (unsigned)e, (unsigned)f, (unsigned)cdc, (unsigned)CUP_LEVEL_E0_CDC_UA);
         have = false;
+    }
+    nvs_plug_t pl;
+    size_t psz = sizeof(pl);
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_blob(h, KEY_PLUG, &pl, &psz) == ESP_OK && psz == sizeof(pl) && pl.cdc == CUP_LEVEL_E0_CDC_UA) {
+            cup_water_set_plug_offsets(&pl.o);
+            char a[12], b[12];
+            plug_off_text(a, sizeof(a), &pl.o, CUP_PLUG_COMPUTER);
+            plug_off_text(b, sizeof(b), &pl.o, CUP_PLUG_CHARGER);
+            printf("[校正] 插線偏移：插電腦 %s、插充電頭 %s\n", a, b);
+        }
+        nvs_close(h);
+    }
+    nvs_pts_t v;
+    size_t sz = sizeof(v);
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_blob(h, KEY_PTS, &v, &sz) == ESP_OK && sz == sizeof(v)) {
+            if (v.cdc != CUP_LEVEL_E0_CDC_UA) {
+                printf("[校正] flash 裡的電子秤對照表是電極0 %u µA 時量的，現在是 %u µA，不能用，請重新量\n",
+                       (unsigned)v.cdc, (unsigned)CUP_LEVEL_E0_CDC_UA);
+            } else if (cup_water_set_points(&v.p)) {
+                printf("[校正] 使用電子秤對照表：%u 點，100%% = %u mL（空杯讀值 %u → 滿杯 %u）\n", (unsigned)v.p.n,
+                       (unsigned)v.p.full_ml, (unsigned)v.p.e0[0], (unsigned)v.p.e0[v.p.n - 1]);
+            } else {
+                printf("[校正] flash 裡的電子秤對照表不合理，不用\n");
+            }
+        }
+        nvs_close(h);
     }
     if (have && cup_water_set_calibration(e, f)) {
         s_cal_from_nvs = true;
@@ -276,9 +414,11 @@ static void cmd_measure(uint32_t ms)
     }
     float avg0 = (float)sum0 / n_e;
     float avg1 = (float)sum1 / n_e;
-    reply("@MEAS n=%" PRIu32 " e0=%.1f e0min=%u e0max=%u e1=%.1f e1min=%u e1max=%u still=%" PRIu32 " pct=%.1f",
+    // e0 是原始讀值（校正用）；pct 扣掉插線偏移後換算；plug = 量的時候插著線（0.9.8 起，校正工具會擋）
+    reply("@MEAS n=%" PRIu32 " e0=%.1f e0min=%u e0max=%u e1=%.1f e1min=%u e1max=%u still=%" PRIu32
+          " pct=%.1f plug=%d",
           n_e, avg0, (unsigned)min0, (unsigned)max0, avg1, (unsigned)min1, (unsigned)max1, still,
-          cup_water_e0_to_pct(avg0));
+          cup_water_e0_to_pct(cup_water_correct(avg0)), cup_water_plugged() ? 1 : 0);
 }
 
 static void cmd_cal_set(const char *args)
@@ -299,6 +439,12 @@ static void cmd_cal_set(const char *args)
         reply("@ERR 寫入 flash 失敗（%s）", esp_err_to_name(err));
         return;
     }
+    // 兩點校正會蓋掉電子秤對照表（不然換算還是用舊的表，新的空杯／滿杯不會生效）
+    cup_water_pts_t none = { 0 };
+    if (nvs_save_pts(&none) != ESP_OK || !apply_pts(&none)) {
+        reply("@ERR 清掉電子秤對照表失敗");
+        return;
+    }
     if (!apply_cal((uint16_t)e, (uint16_t)f)) {
         reply("@ERR 已存進 flash，但主迴圈沒有回應（重開機後會生效）");
         return;
@@ -317,13 +463,106 @@ static void cmd_cal_reset(void)
     }
     uint16_t de, df;
     cup_water_default_calibration(&de, &df);
-    if (!apply_cal(de, df)) {
+    cup_water_pts_t none = { 0 };
+    if (!apply_pts(&none) || !apply_cal(de, df)) {
         reply("@ERR 已清除 flash，但主迴圈沒有回應（重開機後會生效）");
         return;
     }
     s_cal_from_nvs = false;
     printf("[校正] 已清除 flash 的校正值，回到程式預設：空杯 %u、滿杯 %u\n", (unsigned)de, (unsigned)df);
     reply_cal();
+}
+
+// PLUG?：插線偏移（0.9.8）。plug = 現在插著線、pc = 插的是電腦、off = 現在扣掉的偏移、
+// off_pc／off_chg = 學到的插電腦／插充電頭偏移（- = 還沒學過）。PLUG RESET 清掉學到的
+static void reply_plug(void)
+{
+    cup_plug_offsets_t o;
+    cup_water_get_plug_offsets(&o);
+    char a[12], b[12];
+    plug_off_text(a, sizeof(a), &o, CUP_PLUG_COMPUTER);
+    plug_off_text(b, sizeof(b), &o, CUP_PLUG_CHARGER);
+    reply("@PLUG plug=%d off=%.1f off_pc=%s off_chg=%s", cup_water_plugged() ? 1 : 0,
+          (double)cup_water_plug_offset(), a, b);
+}
+
+static void cmd_plug_reset(void)
+{
+    cup_plug_offsets_t none = { 0 };
+    esp_err_t err = nvs_save_plug(&none);
+    if (err != ESP_OK) {
+        reply("@ERR 清除 flash 的插線偏移失敗（%s）", esp_err_to_name(err));
+        return;
+    }
+    s_pending_plug_reset = true;
+    for (int i = 0; i < 20 && s_pending_plug_reset; i++) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    if (s_pending_plug_reset) {
+        reply("@ERR 已清除 flash，但主迴圈沒有回應（重開機後會生效）");
+        return;
+    }
+    printf("[校正] 已清掉學到的插線偏移\n");
+    reply_plug();
+}
+
+// CALP：電子秤對照表（校正工具 tools/cup_tool.py 的「電子秤（水量）」分頁用）。一行最多 63 bytes，所以一點一行：
+//   CALP BEGIN → CALP ADD <讀值> <mL>（由空杯到滿杯）… → CALP END <100% 的 mL>（檢查、存 flash、生效）
+//   CALP? 看目前的表；CALP CLEAR 清掉，回到空杯／滿杯兩點直線
+static void cmd_calp(const char *arg)
+{
+    while (*arg == ' ') arg++;
+    if (strcmp(arg, "BEGIN") == 0) {
+        memset(&s_pts_new, 0, sizeof(s_pts_new));
+        reply("@OK CALP BEGIN");
+    } else if (strncmp(arg, "ADD", 3) == 0) {
+        unsigned e, ml;
+        if (sscanf(arg + 3, "%u %u", &e, &ml) != 2 || e > 1023 || ml > 60000) {
+            reply("@ERR 用法：CALP ADD <讀值 0～1023> <mL>");
+        } else if (s_pts_new.n >= CUP_WATER_MAX_PTS) {
+            reply("@ERR 最多 %d 點", CUP_WATER_MAX_PTS);
+        } else {
+            s_pts_new.e0[s_pts_new.n] = (uint16_t)e;
+            s_pts_new.ml[s_pts_new.n] = (uint16_t)ml;
+            s_pts_new.n++;
+            reply("@OK CALP ADD %u", (unsigned)s_pts_new.n);
+        }
+    } else if (strncmp(arg, "END", 3) == 0) {
+        unsigned full;
+        if (sscanf(arg + 3, "%u", &full) != 1) {
+            reply("@ERR 用法：CALP END <100%% 的 mL>");
+            return;
+        }
+        s_pts_new.full_ml = (uint16_t)full;
+        if (s_pts_new.n == 0 || !cup_water_points_valid(&s_pts_new)) {
+            reply("@ERR 對照表不合理（2～%d 點、讀值要一路變小、mL 要一路變大、讀值總共差 ≥ 20、100%% 的 mL 要在表裡）",
+                  CUP_WATER_MAX_PTS);
+            return;
+        }
+        esp_err_t err = nvs_save_pts(&s_pts_new);
+        if (err != ESP_OK) {
+            reply("@ERR 寫入 flash 失敗（%s）", esp_err_to_name(err));
+            return;
+        }
+        if (!apply_pts(&s_pts_new)) {
+            reply("@ERR 已存進 flash，但主迴圈沒有回應（重開機後會生效）");
+            return;
+        }
+        printf("[校正] 電子秤對照表已存進 flash 並生效：%u 點，100%% = %u mL\n", (unsigned)s_pts_new.n,
+               (unsigned)s_pts_new.full_ml);
+        reply_pts();
+    } else if (strcmp(arg, "CLEAR") == 0) {
+        cup_water_pts_t none = { 0 };
+        esp_err_t err = nvs_save_pts(&none);
+        if (err != ESP_OK || !apply_pts(&none)) {
+            reply("@ERR 清除失敗");
+            return;
+        }
+        printf("[校正] 已清掉電子秤對照表，回到空杯／滿杯兩點直線\n");
+        reply_pts();
+    } else {
+        reply("@ERR 用法：CALP BEGIN｜ADD <讀值> <mL>｜END <100%% 的 mL>｜CLEAR；CALP? 看目前的表");
+    }
 }
 
 // ZERO：杯子現在直立放好 → 當姿態零點（主迴圈做：要靜止 ≥ 1 秒，3 秒內一直在動就失敗）
@@ -453,7 +692,9 @@ static void cmd_help(void)
            "  PING                 確認連線、看韌體版本與校正值\n"
            "  CAL?                 看目前的校正值\n"
            "  CAL SET <空杯> <滿杯>  寫入新的校正值（存 flash、馬上生效）\n"
-           "  CAL RESET            清掉 flash 的校正值，回到程式預設\n"
+           "  CAL RESET            清掉 flash 的校正值（含電子秤對照表），回到程式預設\n"
+           "  CALP BEGIN／ADD <讀值> <mL>／END <100%% mL>／CLEAR／CALP?  電子秤對照表\n"
+           "  PLUG? / PLUG RESET    插線偏移（插著線時扣掉）／清掉學到的\n"
            "  MEASURE <毫秒>        量一段時間的電極平均（1000～30000）\n"
            "  LIVE 1 / LIVE 0      每 0.5 秒送即時讀值 / 停止\n"
            "  BATLOG <序號>        讀電池紀錄（從這個序號開始，一次最多 7 筆）\n"
@@ -542,6 +783,14 @@ static void handle_line(char *line, bool from_ble)
         for (int i = 0; boot_log_format(i, b, sizeof(b)); i++) {
             reply("@BOOT %s", b);
         }
+    } else if (strcmp(line, "PLUG?") == 0) {
+        reply_plug();
+    } else if (strcmp(line, "PLUG RESET") == 0) {
+        cmd_plug_reset();
+    } else if (strcmp(line, "CALP?") == 0) {
+        reply_pts();
+    } else if (strncmp(line, "CALP ", 5) == 0) {
+        cmd_calp(line + 5);
     } else if (strcmp(line, "AFE?") == 0) {
         reply_afe("@AFE");
     } else if (strncmp(line, "AFE ", 4) == 0) {
@@ -571,7 +820,7 @@ static void send_live(void)
     }
     s_reply_ble = s_live_ble;
     reply("@LIVE e0=%u e1=%u pct=%.1f pose=%s moving=%d", (unsigned)s.e0, (unsigned)s.e1,
-          cup_water_e0_to_pct((float)s.e0), s.have_motion ? pose_word(s.pose) : "unknown",
+          cup_water_e0_to_pct(cup_water_correct((float)s.e0)), s.have_motion ? pose_word(s.pose) : "unknown",
           s.have_motion && s.moving ? 1 : 0);
     s_reply_ble = false;
 }
@@ -651,10 +900,33 @@ void tool_cmd_init(void)
     }
 }
 
+// 插線偏移：學到新的就存 flash；PLUG RESET 在這裡清（主迴圈的 task，和水位計算同一個）
+static void plug_poll(void)
+{
+    if (s_pending_plug_reset) {
+        cup_plug_offsets_t none = { 0 };
+        cup_water_set_plug_offsets(&none);
+        (void)cup_water_plug_learned();
+        s_pending_plug_reset = false;
+    }
+    if (cup_water_plug_learned()) {
+        cup_plug_offsets_t o;
+        cup_water_get_plug_offsets(&o);
+        char a[12], b[12];
+        plug_off_text(a, sizeof(a), &o, CUP_PLUG_COMPUTER);
+        plug_off_text(b, sizeof(b), &o, CUP_PLUG_CHARGER);
+        esp_err_t err = nvs_save_plug(&o);
+        printf("[校正] 學到插線偏移：插電腦 %s、插充電頭 %s（%s）\n", a, b,
+               err == ESP_OK ? "已存 flash" : esp_err_to_name(err));
+    }
+}
+
 void tool_cmd_feed(const tool_sample_t *s)
 {
-    bool apply = false;
+    plug_poll();
+    bool apply = false, apply_p = false;
     uint16_t e = 0, f = 0;
+    static cup_water_pts_t p;   // 放 static：主迴圈的堆疊不用多 70 bytes
     portENTER_CRITICAL(&s_lock);
     s_sample = *s;
     s_sample_seq++;
@@ -664,9 +936,19 @@ void tool_cmd_feed(const tool_sample_t *s)
         f = s_pending_full;
         s_pending_cal = false;
     }
+    if (s_pending_pts) {
+        apply_p = true;
+        p = s_pending_pts_val;
+        s_pending_pts = false;
+    }
     portEXIT_CRITICAL(&s_lock);
-    if (apply) {
-        (void)cup_water_set_calibration(e, f);   // 工具那邊驗證過了
+    if (apply_p) {
+        (void)cup_water_set_points(&p);   // 工具那邊驗證過了
+    }
+    if (apply || apply_p) {
+        if (apply) {
+            (void)cup_water_set_calibration(e, f);   // 工具那邊驗證過了
+        }
         portENTER_CRITICAL(&s_lock);
         s_applied_seq++;
         portEXIT_CRITICAL(&s_lock);

@@ -460,9 +460,67 @@ void cup_water_default_calibration(uint16_t *empty, uint16_t *full)
     *full = LEVEL_E0_FULL;
 }
 
+static cup_water_pts_t s_pts;   // n = 0：沒有電子秤對照表
+
+bool cup_water_points_valid(const cup_water_pts_t *p)
+{
+    if (p->n == 0) {
+        return true;   // 清掉
+    }
+    if (p->n < 2 || p->n > CUP_WATER_MAX_PTS || p->e0[0] > LEVEL_E0_MAX) {
+        return false;
+    }
+    for (int i = 1; i < p->n; i++) {
+        if (p->e0[i] >= p->e0[i - 1] || p->ml[i] <= p->ml[i - 1]) {
+            return false;
+        }
+    }
+    if (p->e0[0] - p->e0[p->n - 1] < LEVEL_MIN_SPAN) {
+        return false;
+    }
+    return p->full_ml >= p->ml[1] && p->full_ml <= p->ml[p->n - 1] && p->full_ml > 0;
+}
+
+bool cup_water_set_points(const cup_water_pts_t *p)
+{
+    if (!cup_water_points_valid(p)) {
+        return false;
+    }
+    s_pts = *p;
+    return true;
+}
+
+void cup_water_get_points(cup_water_pts_t *p)
+{
+    *p = s_pts;
+}
+
+bool cup_water_e0_to_ml(float e0, float *ml)
+{
+    const cup_water_pts_t *p = &s_pts;
+    if (p->n < 2) {
+        return false;
+    }
+    if (e0 >= p->e0[0]) {
+        *ml = p->ml[0];            // 比第一點（空杯）還高 → 空杯
+        return true;
+    }
+    int i = 1;
+    while (i < p->n - 1 && e0 < p->e0[i]) {
+        i++;
+    }
+    // 第 i−1 點和第 i 點之間（比最後一點還低：用最後一段延伸，換成 % 時會截在 100）
+    float t = ((float)p->e0[i - 1] - e0) / (float)(p->e0[i - 1] - p->e0[i]);
+    *ml = (float)p->ml[i - 1] + t * (float)(p->ml[i] - p->ml[i - 1]);
+    return true;
+}
+
 float cup_water_e0_to_pct(float e0)
 {
-    float pct = ((float)s_cal_empty - e0) * 100.0f / (float)(s_cal_empty - s_cal_full);
+    float ml;
+    float pct = cup_water_e0_to_ml(e0, &ml)
+                    ? ml * 100.0f / (float)s_pts.full_ml
+                    : ((float)s_cal_empty - e0) * 100.0f / (float)(s_cal_empty - s_cal_full);
     if (pct < WATER_EMPTY_DEADBAND_PCT) pct = 0.0f;
     if (pct > 100.0f) pct = 100.0f;
     return pct;
@@ -475,6 +533,121 @@ static void water_reset_window(void)
     s_unstable_n = 0;
 }
 
+/* ---- 插線偏移（0.9.8）：說明見 cup_state.h ---- */
+#define PLUG_SETTLE_N       10      // 插拔後前 10 筆（約 1 秒；休眠中 = 下一組）不算：讀值剛跳
+#define PLUG_PRE_MAX_GAP    50      // 插拔前的穩定讀值最多是幾次判斷之前的（約 5 秒；讀值偶爾跳 4 也抓得到）
+#define PLUG_MAX_OFF        80.0f   // 學到的偏移超過這個不信（插拔時杯子被碰到、剛好在倒水）
+
+static bool s_plug_known;           // 收過插電狀態了（開機第一次只記狀態）
+static bool s_plugged, s_plug_pc;   // 目前插著線、插的是電腦
+static cup_plug_offsets_t s_plug;   // 學過的偏移
+static bool s_plug_new;             // 學到新的，還沒存 flash
+static int s_settle_n;              // 插拔後還要丟掉幾筆
+// 插拔前的穩定讀值：最近兩次穩定的平均（原始讀值）和它是第幾次判斷；s_try_n = 目前是第幾次判斷。
+// 偵測到插拔的那一輪，讀值可能已經先跳了：最新一次判斷不算，用它之前的
+static uint32_t s_try_n;
+static float s_raw_v[2];
+static uint32_t s_raw_at[2];
+static int s_raw_cnt;               // 0～2：杯子動過就清掉
+// 等插拔後第一次穩定：s_pend = 有可信的插拔前讀值 s_pend_pre；s_pend_kind = 學到的要記在哪一種
+static bool s_pend, s_pend_to_plug;
+static float s_pend_pre;
+static int s_pend_kind;
+
+static int plug_kind(bool pc)
+{
+    return pc ? CUP_PLUG_COMPUTER : CUP_PLUG_CHARGER;
+}
+
+float cup_water_plug_offset(void)
+{
+    if (!s_plugged) {
+        return 0.0f;
+    }
+    int k = plug_kind(s_plug_pc);
+    if (s_plug.have & (1u << k)) {
+        return s_plug.off[k];
+    }
+    if (s_plug.have & (1u << (k ^ 1))) {
+        return s_plug.off[k ^ 1];
+    }
+    return 0.0f;
+}
+
+bool cup_water_plugged(void)
+{
+    return s_plugged;
+}
+
+float cup_water_correct(float raw_e0)
+{
+    return raw_e0 - cup_water_plug_offset();
+}
+
+void cup_water_set_plug(bool plugged, bool computer)
+{
+    if (!s_plug_known || plugged == s_plugged) {
+        s_plug_known = true;
+        s_plugged = plugged;
+        s_plug_pc = computer;   // 插電腦時 D3 先變高、USB 連上晚一點：插著時插法可以再更新
+        return;
+    }
+    int was_kind = plug_kind(s_plug_pc);
+    s_plugged = plugged;
+    s_plug_pc = computer;
+    // 插拔前的讀值：最新一次判斷之前的那次穩定
+    int i = (s_raw_cnt >= 1 && s_raw_at[0] < s_try_n) ? 0 : 1;
+    s_pend = s_raw_cnt > i && s_try_n - s_raw_at[i] <= PLUG_PRE_MAX_GAP;
+    s_pend_pre = s_raw_v[i];
+    s_pend_to_plug = plugged;
+    s_pend_kind = was_kind;
+    s_raw_cnt = 0;
+    water_reset_window();
+    s_settle_n = PLUG_SETTLE_N;
+    s_holding = true;
+}
+
+void cup_water_set_plug_offsets(const cup_plug_offsets_t *o)
+{
+    s_plug = *o;
+    s_plug.have &= 3u;
+}
+
+void cup_water_get_plug_offsets(cup_plug_offsets_t *o)
+{
+    *o = s_plug;
+}
+
+bool cup_water_plug_learned(void)
+{
+    bool r = s_plug_new;
+    s_plug_new = false;
+    return r;
+}
+
+// 插拔後第一次穩定：和插拔前比，學偏移
+static void plug_learn(float post)
+{
+    s_pend = false;
+    float off = s_pend_to_plug ? post - s_pend_pre : s_pend_pre - post;
+    if (off > PLUG_MAX_OFF || off < -PLUG_MAX_OFF) {
+        return;
+    }
+    // 插上：插法用現在的（插電腦時 USB 晚一點才連上）；拔掉：用拔之前的
+    int k = s_pend_to_plug ? plug_kind(s_plug_pc) : s_pend_kind;
+    s_plug.off[k] = off;
+    s_plug.have |= (uint8_t)(1u << k);
+    s_plug_new = true;
+}
+
+// 杯子傾斜過（拿起來喝、倒水）：插拔前後的水量可能不一樣，不能比。
+// 直立時晃一下不算：插拔線本來就會碰到杯子，等它再放穩量到的水量還是一樣
+static void plug_tilted(void)
+{
+    s_raw_cnt = 0;
+    s_pend = false;
+}
+
 // 一組讀值夠穩定（最大 − 最小 ≤ WATER_STABLE_RANGE 或 force）就把平均存成目前的水位，否則保持舊值
 static bool water_take(const uint16_t *v, int n, bool force)
 {
@@ -485,11 +658,27 @@ static bool water_take(const uint16_t *v, int n, bool force)
         if (v[i] < lo) lo = v[i];
         if (v[i] > hi) hi = v[i];
     }
+    s_try_n++;
     if (!force && hi - lo > WATER_STABLE_RANGE) {
         s_holding = true;
         return false;
     }
-    s_water_e0 = (float)sum / n;
+    float raw = (float)sum / n;
+    if (force) {
+        s_pend = false;   // 一直不穩定：這次插拔不學，用之前學到的
+    } else {
+        if (s_pend) {
+            plug_learn(raw);
+        }
+        s_raw_v[1] = s_raw_v[0];
+        s_raw_at[1] = s_raw_at[0];
+        s_raw_v[0] = raw;
+        s_raw_at[0] = s_try_n;
+        if (s_raw_cnt < 2) {
+            s_raw_cnt++;
+        }
+    }
+    s_water_e0 = cup_water_correct(raw);
     s_have_water = true;
     s_holding = false;
     return true;
@@ -500,6 +689,14 @@ void cup_water_add_sample(uint16_t e0, bool valid)
     if (!valid) {
         // 傾斜或移動：清掉暫存，回到直立靜止後重新累積，避免混到晃動中的讀值
         water_reset_window();
+        s_holding = true;
+        if (s_pose != CUP_POSE_UPRIGHT && s_pose != CUP_POSE_UNKNOWN) {
+            plug_tilted();
+        }
+        return;
+    }
+    if (s_settle_n > 0) {
+        s_settle_n--;   // 剛插拔：讀值還在跳
         s_holding = true;
         return;
     }
@@ -527,6 +724,12 @@ bool cup_water_add_burst(const uint16_t *e0, int n, bool valid)
     // 休眠中一次量好的一組讀值（200 ms 內 10 筆），自己就是一個判斷窗；順便清掉活動中的暫存，喚醒後重新收
     water_reset_window();
     if (!valid || n <= 0) {
+        s_holding = true;
+        plug_tilted();   // 休眠中不是直立
+        return false;
+    }
+    if (s_settle_n > 0) {
+        s_settle_n = 0;   // 剛插拔：這組不算，下一組再量
         s_holding = true;
         return false;
     }

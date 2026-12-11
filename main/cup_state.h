@@ -115,6 +115,25 @@ bool cup_water_set_calibration(uint16_t empty, uint16_t full);
 void cup_water_get_calibration(uint16_t *empty, uint16_t *full);
 void cup_water_default_calibration(uint16_t *empty, uint16_t *full);
 
+// 電子秤多點校正（0.9.7）：電極0 讀值 ↔ 實際水量（mL = g）的對照表，由校正工具（tools/cup_tool.py「電子秤（水量）」分頁）量好寫入。
+// 有對照表時，水位 % 改成「水量比例」= 分段直線換算的 mL ÷ full_ml × 100（杯子上寬下窄、電極不成直線都對），
+// 沒有時照舊用空杯／滿杯兩點直線（高度比例）。
+#define CUP_WATER_MAX_PTS       16
+typedef struct {
+    uint8_t n;                          // 幾個點（0 = 沒有對照表）
+    uint16_t full_ml;                   // 100% 的水量（水面切齊主條銅箔頂端時秤到的克數）
+    uint16_t e0[CUP_WATER_MAX_PTS];     // 由少到多：讀值要一路變小（水越多讀值越小）
+    uint16_t ml[CUP_WATER_MAX_PTS];     //           水量要一路變大
+} cup_water_pts_t;
+
+// 合理：2～16 點、讀值嚴格遞減（≤ 1023）、水量嚴格遞增、讀值總共差 ≥ 20、full_ml 在第 2 點～最後一點的水量之間
+bool cup_water_points_valid(const cup_water_pts_t *p);
+// 換成這張對照表（n = 0 = 清掉，回到兩點直線）；不合理回傳 false、不變
+bool cup_water_set_points(const cup_water_pts_t *p);
+void cup_water_get_points(cup_water_pts_t *p);
+// 用目前的對照表把讀值換成 mL（沒有對照表回傳 false）
+bool cup_water_e0_to_ml(float e0, float *ml);
+
 // 用目前的校正值把電極0 讀值換成水位 %（0～100，超出的截掉；< 3% 當成空杯 0%）
 float cup_water_e0_to_pct(float e0);
 
@@ -123,6 +142,29 @@ bool cup_water_get(float *pct);
 
 // 目前的水位是不是「保持中」（傾斜或移動，沿用之前的值）
 bool cup_water_holding(void);
+
+// ---- 插線偏移（0.9.8）----
+// 插上 USB 線／充電頭後電路板的地接到外面，同樣的水讀值會整個跳一截（實測插電讀值比較小）。
+// 校正一律在拔線（只用電池）時做，插著線時把讀值扣掉偏移再換算，水位和喝水事件就和拔線時一樣。
+// 偏移 = 插著時的讀值 − 拔掉時的讀值。插拔那一下水量不會變：插拔前最後一次穩定讀值和插拔後第一次
+// 穩定讀值的差就是偏移（插線時杯子晃一下沒關係，等放穩再量；中間傾斜過 = 可能喝過、倒過水，就不學，用上次學到的）。
+// 插電腦、插充電頭接地不一樣，分開記。
+#define CUP_PLUG_COMPUTER       0
+#define CUP_PLUG_CHARGER        1
+typedef struct {
+    float off[2];       // [CUP_PLUG_COMPUTER]、[CUP_PLUG_CHARGER]
+    uint8_t have;       // bit i = off[i] 學過
+} cup_plug_offsets_t;
+// 目前插電狀態（battery_update 每次都呼叫；computer = USB 接著電腦）。開機後第一次只記下狀態不學
+void cup_water_set_plug(bool plugged, bool computer);
+// 學過的偏移（開機從 flash 載入；學到新的之後 cup_water_plug_learned 回傳 true 一次，讓 main 存 flash）
+void cup_water_set_plug_offsets(const cup_plug_offsets_t *o);
+void cup_water_get_plug_offsets(cup_plug_offsets_t *o);
+bool cup_water_plug_learned(void);
+// 目前要扣的偏移（拔線時 0；這種插法還沒學過就用另一種，都沒有就 0）、原始讀值扣掉後的值
+float cup_water_plug_offset(void);
+float cup_water_correct(float raw_e0);
+bool cup_water_plugged(void);
 
 /* ========================================================================== */
 /*  喝水／加水事件                                                              */
