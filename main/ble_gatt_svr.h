@@ -7,11 +7,15 @@
  *   Data Notify  3c8b0003-…  杯→App  Notify  type(1) + value(uint32 LE) + timestamp(uint32 LE) = 9 bytes
  *   ACK          3c8b0004-…  App→杯  Write   1 byte [0x01] = 收到（只計數）；
  *                                              3 bytes [0x07, seq 低 8 bits, seq 高 3 bits] = 確認某一筆 DRINK_EVENT
- *   Device Status 3c8b0005-… 杯→App  Read/Notify  10 bytes（韌體 0.4.0 起；之前是前 4 bytes）：
+ *   Device Status 3c8b0005-… 杯→App  Read/Notify  13 bytes（0.9.10 起；0.4.0～0.8.x 10 bytes、0.9.0～0.9.9 11 bytes、
+ *                                              更早是前 4 bytes）：
  *                                              [電量 %（0xFF=未知）, 韌體 major, minor, patch,
- *                                               BLE 位址 6 bytes，顯示順序（最高位元組在前）]
+ *                                               BLE 位址 6 bytes，顯示順序（最高位元組在前）,
+ *                                               byte 10 旗標（0.9.0 起，充電狀態）,
+ *                                               bytes 11..12 滿杯 mL uint16 LE（0.9.10 起，電子秤對照表的 100% 水量；只有兩點校正 = 0）]
  *                                              例：位址 58:E6:C5:12:E0:CE → 58 E6 C5 12 E0 CE。
  *                                              App 用這 6 bytes 當 cup_hardware_id（iOS 拿不到 BLE 位址）。
+ *                                              讀得比較短的舊 App 照樣能用（多的 bytes 不看）。
  *                                              內容由 cup_state.c 的 cup_status_encode 組出來
  *
  * Data Notify 的 type：
@@ -33,7 +37,8 @@
  *                 timestamp   = 事件開始時間（Unix 秒）
  *                 App 收到後要寫 3-byte ACK，韌體才把它從 flash 刪除；沒收到 ACK 會重送（同一筆可能收到不只一次，
  *                 App 要回 ACK 並自己去重）。連線中即時送，斷線時存著，重新訂閱 1.5 秒後依序補傳，一次只在途一筆
- *   0x08 WATER_LIVE（韌體 0.9.9 起）即時水位，只給 App 的水位畫面顯示（不拿來記錄、不算喝水，App 不回 ACK、不寫 log）。
+ *   0x08 WATER_LIVE（韌體 0.9.9 起）即時水位，只給 App 的水位畫面顯示（不拿來記錄、不算喝水；App 1.1.10 起不回 ACK、
+ *                 不寫 log，1.1.9 以前會回，見下面「注意」）。
  *                 value 格式和 0x02 WATER 完全一樣（同一個編碼函式）。
  *                 0x02 要等杯子靜止、讀值穩定才更新（喝水事件、紀錄用），倒水、水面在晃時一直送舊值；
  *                 0x08 只要直立（移動中也送）就每 200 ms 送一次：最近 3 筆電極0 平均，換算和 0x02 相同。
@@ -41,6 +46,19 @@
  *                 剛放回直立的第一個值直接採用（放下後馬上反映喝掉的量）
  *                 不送：傾斜／飲用中／倒下／姿態未知、這一輪電極沒讀到、休眠中、插拔線後讀值還在跳的約 1 秒、
  *                 剛直立還沒收滿 3 筆。沒有 IMU 時當成一直直立（和 0x02 一樣）
+ *   0x09 DETECT（韌體 0.9.10 起）喝水偵測的進度，只給 App 顯示（不記錄；不需要 ACK）。格式見 cup_state.h 的 cup_detect_t：
+ *                 bits 2..0   = 階段：0 idle（放穩、沒有待確認）、1 lifted（拿起／傾斜／移動中）、2 settling（放回直立，
+ *                               等 3 秒放穩）、3 rise_pending（直立不動的加水確認中）、4 drop_pending（直立不動的喝水確認中）、
+ *                               5 paused（校正工具在用、插拔線後等讀值穩定：不偵測）、6 result_none（剛結算，沒有事件；送一次就回 idle）
+ *                 bit 3       = saw_drinking（這段過程出現過飲用中姿態）
+ *                 bits 11..4  = 參考水位，0.5%（0～200）：過程的基準 A／加水確認的起點 P／基準；沒有基準 = 0
+ *                 bits 19..12 = 目前水位，0.5%（最新的穩定水位；拿起中是最後一次的）
+ *                 bits 25..20 = 再幾秒有結果（0～62），63 = 沒有／不知道
+ *                 bits 31..26 = 0
+ *                 什麼時候送：階段改變馬上送（相隔至少 300 ms）；階段 1～5 每秒送一次；App 訂閱後 1.5 秒補送一次；
+ *                 休眠中只在階段／參考水位／saw 改變時送（目前水位、倒數不算）。產生事件後回到 idle（結果就是那筆 0x07）
+ *   注意：App 1.1.9 以前看到不認得的 type（0x08、0x09）照樣寫 1-byte ACK [0x01] 並寫 log（不是「忽略」），
+ *   所以每送一筆舊 App 就多一次寫入；0x09 只在偵測有進度時每秒一筆，平常放著只在改變時送
  *
  * 藍牙更新韌體（0.7.0 起）：另一個 Service 3c8b0010-…（Control 0011、Data 0012），格式見 ota_proto.h，
  * 電腦端 tools/ble_ota.py。和 App 的資料協定無關，App 不用改。
@@ -59,7 +77,7 @@
 
 #define CUP_FW_MAJOR 0
 #define CUP_FW_MINOR 9
-#define CUP_FW_PATCH 9
+#define CUP_FW_PATCH 10
 
 // App 訂閱 Data Notify 後等多久才補送目前狀態與未確認的事件（太早送，App 可能還沒準備好接收而漏掉）
 #define SUBSCRIBE_RESEND_MS 1500
@@ -80,6 +98,7 @@ const char *ble_cup_name(void);   // 廣播名稱，sync 之前是空字串
 // 送出 Data Notify（沒有訂閱時直接略過）
 void ble_cup_send_water(float pct);
 void ble_cup_send_water_live(float pct);   // 0x08 WATER_LIVE（0.9.9）：value 和 0x02 同格式
+void ble_cup_send_detect(uint32_t value);  // 0x09 DETECT（0.9.10）：value 由 cup_detect_encode 產生
 void ble_cup_send_raw(uint16_t count);
 void ble_cup_send_pose(float tilt_deg, uint8_t pose, bool moving);
 void ble_cup_send_attitude(float pitch_deg, float roll_deg);
@@ -128,6 +147,8 @@ uint32_t ble_cup_subscribe_count(void);
 void ble_cup_set_status(uint8_t pct, uint8_t flags);
 // 只更新電量（旗標不變）；數值有變而且 App 有訂閱時會 Notify
 void ble_cup_set_battery(uint8_t pct);
+// 內容不是電量／旗標的部分變了（0.9.10：電子秤對照表改了 → 滿杯 mL）：馬上 Notify 給訂閱的 App
+void ble_cup_refresh_status(void);
 
 // 休眠前呼叫：主動斷開連線、停止廣播，App 會立刻知道水杯斷線（不必等連線逾時）
 void ble_cup_shutdown(void);

@@ -15,7 +15,11 @@
  *   錯誤回 @ERR <原因>。
  *
  *   收到任何指令後 TOOL_KEEPAWAKE_MS（60 秒）內不休眠（休眠中會醒來），量測才有即時資料；
- *   這段期間 main.c 不印序列埠表格，避免和 @ 開頭的回覆混在同一行。
+ *   這段期間 main.c 不印序列埠表格，避免和 @ 開頭的回覆混在同一行，也不偵測喝水／加水（0.9.10：
+ *   校正時倒水、倒掉、拿來拿去都不算；開始、結束都清掉基準，見 cup_state.h 的 cup_event_set_paused）。
+ *   校正值、電子秤對照表、插線校正一套用就 cup_event_reset()（換算變了，舊的基準不能比）。
+ *   BATLOG 不算「有人在用」（tools/bat_log.py 一連就是好幾個小時，不能讓偵測停那麼久）；
+ *   只訂閱藍牙校正的特徵值、沒送指令也不算（bat_log.py 也會訂閱）。
  */
 #pragma once
 
@@ -48,7 +52,7 @@ void tool_cmd_zero_done(bool ok);
 bool tool_cmd_afe_requested(uint8_t *cdc_ua, uint8_t *cdt);
 void tool_cmd_afe_done(bool ok);
 
-// 校正工具最近（TOOL_KEEPAWAKE_MS 內）有送指令：不要休眠、不要印表格
+// 校正工具最近（TOOL_KEEPAWAKE_MS 內）有送指令（BATLOG 不算）：不要休眠、不要印表格、不偵測喝水（0.9.10）
 bool tool_cmd_active(void);
 
 // 藍牙校正（0.8.0 起）：ble_gatt_svr.c 的 Tool Service（3c8b0020／特徵值 0021）收到一行指令時呼叫（NimBLE host task）。

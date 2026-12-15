@@ -49,6 +49,7 @@ static const ble_uuid128_t k_tool_chr_uuid = CUP_UUID(0x21);
 #define MSG_STATE     0x06
 #define MSG_DRINK_EVT 0x07
 #define MSG_WATER_LIVE 0x08   // 0.9.9：即時水位（只給 App 顯示，App 不回 ACK）
+#define MSG_DETECT    0x09    // 0.9.10：偵測進度（只給 App 顯示，不需要 ACK）
 #define DATA_LEN      9
 #define FILL25_MAX    ((1u << 25) - 1)
 
@@ -166,12 +167,12 @@ static void link_touch(uint16_t handle)
     }
 }
 
-// Device Status 的內容：[電量, major, minor, patch, 位址 6 bytes（最高位元組在前）, 旗標]，
-// 回傳長度（11；沒有位址時 4）
+// Device Status 的內容：[電量, major, minor, patch, 位址 6 bytes（最高位元組在前）, 旗標, 滿杯 mL（uint16 LE）]，
+// 回傳長度（13；沒有位址時 4）。滿杯 mL 讀 cup_state.c 的電子秤對照表（另一個 task 改表時最多讀到一次舊值，只是顯示用）
 static size_t status_fill(uint8_t battery, uint8_t st[CUP_STATUS_LEN])
 {
     return cup_status_encode(battery, CUP_FW_MAJOR, CUP_FW_MINOR, CUP_FW_PATCH,
-                             s_addr_valid ? s_addr_le : NULL, s_status_flags, st);
+                             s_addr_valid ? s_addr_le : NULL, s_status_flags, cup_water_full_ml(), st);
 }
 
 static void put_u32(uint8_t *p, uint32_t v)
@@ -681,6 +682,11 @@ void ble_cup_send_water_live(float pct)
     notify_data(MSG_WATER_LIVE, water_value(pct));
 }
 
+void ble_cup_send_detect(uint32_t value)
+{
+    notify_data(MSG_DETECT, value);
+}
+
 void ble_cup_send_raw(uint16_t count)
 {
     notify_data(MSG_RAW, count);
@@ -711,8 +717,13 @@ void ble_cup_set_status(uint8_t pct, uint8_t flags)
     }
     s_battery = pct;
     s_status_flags = flags;   // 電量或充電狀態一變就 Notify（不等下一次量測週期）
+    ble_cup_refresh_status();
+}
+
+void ble_cup_refresh_status(void)
+{
     uint8_t st[CUP_STATUS_LEN];
-    size_t st_len = status_fill(pct, st);
+    size_t st_len = status_fill(s_battery, st);
     for (int i = 0; i < MAX_LINKS; i++) {
         uint16_t conn = s_links[i].handle;
         if (conn == BLE_HS_CONN_HANDLE_NONE || !s_links[i].status_sub) {

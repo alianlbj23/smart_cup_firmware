@@ -5,6 +5,8 @@
  * 「水位新鮮」照 cup_water_add_sample 的行為模擬：直立且沒在動（0.5 秒）後開始收，收滿 1 秒（10 筆）就有新讀值
  * （假設讀值穩定）。
  * 休眠（doze_loop）每 5 秒量一次水位，用 doze_sample() 模擬。
+ * 0.9.10 起有些情境從電極讀值一路模擬（tick_e0／run_e0）：讀值 → cup_water_add_sample（穩定的水位、插線修正、
+ * 10 秒放棄等穩定的 force）→ cup_event_update，和 main.c 的 live_loop 一樣，不是直接餵理想的水位。
  *
  * run.sh 會編兩次：預設參數，以及 -DEVT_STATIC_DROP_ENABLE=0（關掉「直立不動時水位下降也算喝水」，
  * 這時定義 TEST_STATIC_DISABLED，改測「關掉後回到 0.3.0 的行為」）。
@@ -52,6 +54,7 @@ static void record(const cup_event_t *ev)
 
 static void reset_all(void)
 {
+    cup_event_set_paused(false);
     cup_event_reset();
     s_now = 1000;
     s_was_upright_still = false;
@@ -260,8 +263,8 @@ static void t_static_drift(void)
     printf("杯子不動時倒水進去 → 只更新基準(直立不動的規則關掉時)\n");
     CHECK(s_n_events == 0);
 #else
-    printf("杯子不動時慢慢倒水進去(10 秒)→ 拆成前後相接的加水事件,加起來等於實際加的量\n");
-    CHECK(s_n_events >= 1);
+    printf("杯子不動時慢慢倒水進去(10 秒)→ 倒完才確認,剛好一筆 30→80(0.9.9 以前會拆成好幾筆)\n");
+    CHECK(s_n_events == 1);
     for (int i = 0; i < s_n_events && i < 16; i++) {
         CHECK(s_events[i].kind == CUP_EVT_REFILL && s_events[i].stationary);
         if (i > 0) {
@@ -295,7 +298,7 @@ static void t_too_long(void)
 
 static void t_doze(void)
 {
-    printf("休眠中水位變化 → 只更新基準；喚醒後的過程和新基準比\n");
+    printf("休眠中倒水（還沒確認）→ 基準留在倒水前（0.9.10）；喚醒後喝一口放下 → 一筆淨加水 60→70，帶 saw_drinking\n");
     reset_all();
     put_down(60, 31000);
     // 進入休眠（直立靜止）：休眠中每 5 秒量一次，有人直接往杯子裡倒水
@@ -305,7 +308,11 @@ static void t_doze(void)
     s_now += 5000;
     CHECK(s_n_events == 0);
     float b;
-    CHECK(cup_event_baseline(&b) && near(b, 75));
+#ifdef TEST_STATIC_DISABLED
+    CHECK(cup_event_baseline(&b) && near(b, 75));   // 直立不動的規則關掉：基準跟著水位走（0.3.0）
+#else
+    CHECK(cup_event_baseline(&b) && near(b, 60));   // 0.9.9 以前這裡已經被推到 75，倒的水就漏記了
+#endif
     // 拿起杯子 → 喚醒
     uint32_t wake_at = s_now;
     cup_event_wake(s_now);
@@ -313,7 +320,12 @@ static void t_doze(void)
     sip(75);
     put_down(70, 5000);
     CHECK(s_n_events == 1);
-    CHECK(near(s_events[0].before_pct, 75) && near(s_events[0].after_pct, 70));
+#ifdef TEST_STATIC_DISABLED
+    CHECK(s_events[0].kind == CUP_EVT_DRINK && near(s_events[0].before_pct, 75) && near(s_events[0].after_pct, 70));
+#else
+    CHECK(s_events[0].kind == CUP_EVT_REFILL && s_events[0].saw_drinking && !s_events[0].stationary);
+    CHECK(near(s_events[0].before_pct, 60) && near(s_events[0].after_pct, 70));
+#endif
     CHECK(s_events[0].start_ms == wake_at);
 
     printf("喚醒後放回、水位沒變 → 不產生事件\n");
@@ -651,12 +663,12 @@ static void t_static_small_sips(void)
 
 static void t_static_rise(void)
 {
-    printf("直立不動時倒水進去 → 持續 8 秒後記一筆加水;之後的下降和新的基準比\n");
+    printf("直立不動時倒水進去 → 持續 8 秒（沒有新高）後記一筆加水;之後的下降和新的基準比\n");
     reset_all();
     put_down(30, 5000);
     uint32_t poured_at = s_now;
     put_down(45, STATIC_HOLD_MS - 200);
-    CHECK(s_n_events == 0 && baseline_is(45));   // 還沒持續夠久;基準照舊馬上跟上去
+    CHECK(s_n_events == 0 && baseline_is(30));   // 還沒確認:基準留在起點 P(0.9.10;以前馬上推到 45)
     put_down(45, 400);
     CHECK(s_n_events == 1);
     cup_event_t *e = &s_events[0];
@@ -682,10 +694,12 @@ static void t_static_rise(void)
 
 static void t_static_refill(void)
 {
-    printf("加水不到 3%% → 不記\n");
+    printf("加水不到 3%% → 不記;1 分鐘後基準才接受新的水位(當成漂移)\n");
     reset_all();
     put_down(50, 5000);
     put_down(52.5f, 60000);
+    CHECK(s_n_events == 0 && baseline_is(50));
+    put_down(52.5f, 1000);
     CHECK(s_n_events == 0 && baseline_is(52.5f));
 
     printf("讀值上下跳(±1.5%%)很久 → 不會被當成加水\n");
@@ -711,21 +725,20 @@ static void t_static_refill(void)
     put_down(50, 60000);
     CHECK(refill_total() == 0);
 
-    printf("倒完水 3 秒就拿起來喝一口(還沒滿 8 秒)→ 拿起時補記加水,喝的那一口照常另外記,不互相抵銷\n");
+    printf("倒完水 3 秒就拿起來喝一口(還沒確認)→ 拿起時不記;放穩後一筆淨加水 30→41,帶 saw_drinking(0.9.10)\n");
     reset_all();
     put_down(30, 5000);
-    uint32_t poured = s_now;
     put_down(45, 3000);
     CHECK(s_n_events == 0);
+    uint32_t lift_at = s_now;
     sip(45);
-    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_REFILL && s_events[0].stationary);
-    CHECK(near(s_events[0].before_pct, 30) && near(s_events[0].after_pct, 45));
-    CHECK(s_events[0].start_ms == poured);
+    CHECK(s_n_events == 0);                          // 0.9.9 以前在這裡補記加水 30→45
     put_down(41, 5000);
-    CHECK(s_n_events == 2 && s_events[1].kind == CUP_EVT_DRINK && s_events[1].saw_drinking);
-    CHECK(near(s_events[1].before_pct, 45) && near(s_events[1].after_pct, 41));
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_REFILL && s_events[0].saw_drinking);
+    CHECK(near(s_events[0].before_pct, 30) && near(s_events[0].after_pct, 41) && !s_events[0].stationary);
+    CHECK(s_events[0].start_ms == lift_at);
     put_down(41, 60000);
-    CHECK(s_n_events == 2);
+    CHECK(s_n_events == 1 && baseline_is(41));
 
     printf("水位跳高不到 2 秒杯子就被拿起(手碰到感應區)→ 不會被當成加水\n");
     reset_all();
@@ -735,16 +748,15 @@ static void t_static_refill(void)
     put_down(50, 5000);
     CHECK(refill_total() == 0);
 
-    printf("倒水進去之後馬上用吸管喝 → 加水記到最高的水位,喝水另外記一筆,兩筆相接\n");
+    printf("倒水進去之後馬上用吸管喝(還沒確認)→ 一筆淨加水,B = 確認當下的水位(不是最高值),喝的那一口不另外記\n");
     reset_all();
     put_down(30, 5000);
     put_down(45, 3000);
     put_down(41, 30000);
-    CHECK(s_n_events == 2);
-    CHECK(s_events[0].kind == CUP_EVT_REFILL);
-    CHECK(near(s_events[0].before_pct, 30) && near(s_events[0].after_pct, 45));
-    CHECK(s_events[1].kind == CUP_EVT_DRINK);
-    CHECK(near(s_events[1].before_pct, 45) && near(s_events[1].after_pct, 41));
+    CHECK(s_n_events == 1);
+    CHECK(s_events[0].kind == CUP_EVT_REFILL && s_events[0].stationary);
+    CHECK(near(s_events[0].before_pct, 30) && near(s_events[0].after_pct, 41));
+    CHECK(baseline_is(41));
 
     printf("休眠中倒水進去 → 連續 3 筆(約 10 秒)後記一筆加水\n");
     reset_all();
@@ -760,18 +772,20 @@ static void t_static_refill(void)
     doze_sample(50);
     CHECK(s_n_events == 1);
 
-    printf("休眠中倒水進去、量到 2 筆之後被拿起來(還沒滿 3 筆)→ 喚醒時補記加水\n");
+    printf("休眠中倒水進去、量到 2 筆之後被拿起來(還沒確認)→ 喚醒時不記,放穩後結算一筆加水 30→50\n");
     reset_all();
     put_down(30, 5000);
     doze_sample(30);
     doze_sample(50);
     doze_sample(50);
-    CHECK(s_n_events == 0);
+    CHECK(s_n_events == 0 && baseline_is(30));
     cup_event_wake(s_now);
     run(CUP_POSE_UPRIGHT, true, 50, 1000);
-    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_REFILL);
-    CHECK(near(s_events[0].before_pct, 30) && near(s_events[0].after_pct, 50));
+    CHECK(s_n_events == 0);
     put_down(50, 5000);
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_REFILL && !s_events[0].saw_drinking);
+    CHECK(near(s_events[0].before_pct, 30) && near(s_events[0].after_pct, 50));
+    put_down(50, 60000);
     CHECK(s_n_events == 1);
 
     printf("休眠中喚醒後杯子馬上又直立靜止 → 補記的加水照樣送出\n");
@@ -785,7 +799,7 @@ static void t_static_refill(void)
     CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_REFILL);
     CHECK(near(s_events[0].before_pct, 30) && near(s_events[0].after_pct, 50));
 
-    printf("休眠中只量到 1 筆就被拿起來 → 來不及確認,不記加水;之後喝的照常從倒完的水位算\n");
+    printf("休眠中只量到 1 筆就被拿起來喝 → 放穩後一筆淨加水 30→45,帶 saw_drinking(0.9.9 以前漏記加水、記喝水 50→45)\n");
     reset_all();
     put_down(30, 5000);
     doze_sample(30);
@@ -793,8 +807,8 @@ static void t_static_refill(void)
     cup_event_wake(s_now);
     sip(50);
     put_down(45, 5000);
-    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_DRINK);
-    CHECK(near(s_events[0].before_pct, 50) && near(s_events[0].after_pct, 45));
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_REFILL && s_events[0].saw_drinking);
+    CHECK(near(s_events[0].before_pct, 30) && near(s_events[0].after_pct, 45));
 }
 
 static void t_static_and_lift(void)
@@ -938,6 +952,528 @@ static void t_doze_static(void)
     doze_sample(50);
     CHECK(s_n_events == 0 && baseline_is(50));
 }
+
+/* ========================================================================== */
+/*  0.9.10：直立不動加水的新規則、暫停、插拔、0x09 DETECT                        */
+/* ========================================================================== */
+// 只算「加水」或「喝水」的筆數
+static int count_kind(cup_event_kind_t k)
+{
+    int n = 0;
+    for (int i = 0; i < s_n_events && i < 16; i++) {
+        if (s_events[i].kind == k) {
+            n++;
+        }
+    }
+    return n;
+}
+
+// 拿起來（沒有飲用姿態）：移動 → 傾斜 → 放下（還在晃）
+static void lift_no_drink(float level, uint32_t tilt_ms)
+{
+    run(CUP_POSE_UPRIGHT, true, level, 500);
+    run(CUP_POSE_TILTED, true, level, tilt_ms);
+    run(CUP_POSE_UPRIGHT, true, level, 500);
+}
+
+static void t_refill_pickup(void)
+{
+    static const uint32_t k_wait[] = { 1000, 3000, 5000 };
+    for (size_t k = 0; k < sizeof(k_wait) / sizeof(k_wait[0]); k++) {
+        printf("桌上倒水 30→60%%，%u 秒後（還沒確認）拿起來 → 拿起、放回都不記；放穩後一筆加水 30→60\n",
+               (unsigned)(k_wait[k] / 1000));
+        reset_all();
+        put_down(30, 5000);
+        for (int i = 1; i <= 10; i++) {
+            put_down(30 + 3.0f * i, 200);       // 2 秒倒完
+        }
+        put_down(60, k_wait[k]);
+        CHECK(s_n_events == 0 && baseline_is(30));   // 基準留在倒水前 P
+        uint32_t lift_at = s_now;
+        lift_no_drink(60, 2000);
+        CHECK(s_n_events == 0);                      // 拿起當下不記（手握著時讀值會亂跳）
+        put_down(60, 2900);
+        CHECK(s_n_events == 0);                      // 還沒放穩 3 秒
+        put_down(60, 2000);
+        CHECK(s_n_events == 1);
+        CHECK(s_events[0].kind == CUP_EVT_REFILL && !s_events[0].saw_drinking && !s_events[0].stationary);
+        CHECK(near(s_events[0].before_pct, 30) && near(s_events[0].after_pct, 60));
+        CHECK(s_events[0].start_ms == lift_at);
+        put_down(60, 60000);
+        CHECK(s_n_events == 1 && baseline_is(60));
+    }
+
+    printf("桌上倒水 30→60%%，1 秒後拿起來喝到 52%% → 一筆淨加水 30→52、帶 saw_drinking，沒有假的喝水\n");
+    reset_all();
+    put_down(30, 5000);
+    put_down(60, 1000);
+    sip(60);
+    put_down(52, 5000);
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_REFILL && s_events[0].saw_drinking);
+    CHECK(near(s_events[0].before_pct, 30) && near(s_events[0].after_pct, 52));
+    put_down(52, 60000);
+    CHECK(s_n_events == 1 && count_kind(CUP_EVT_DRINK) == 0);
+
+    printf("桌上倒水 50→60%%（還沒確認）就拿起來喝光 → 放穩後一筆喝水 50→10（從倒水前的 P 算）\n");
+    reset_all();
+    put_down(50, 5000);
+    put_down(60, 2000);
+    sip(60);
+    put_down(10, 5000);
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_DRINK && s_events[0].saw_drinking);
+    CHECK(near(s_events[0].before_pct, 50) && near(s_events[0].after_pct, 10));
+}
+
+static void t_refill_long_pour(void)
+{
+    printf("倒 15 秒、每 100 ms 都有新的水位（= 水位層放棄等穩定照常更新）→ 倒完才確認，剛好一筆加水 20→80（0.9.9 倒到一半就記）\n");
+    reset_all();
+    put_down(20, 5000);
+    for (int i = 1; i <= 150; i++) {
+        put_down(20 + 0.4f * i, 100);   // 每 100 ms +0.4%
+    }
+    CHECK(s_n_events == 0);
+    put_down(80, STATIC_HOLD_MS + 500);
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_REFILL && s_events[0].stationary);
+    CHECK(near(s_events[0].before_pct, 20) && near(s_events[0].after_pct, 80));
+    put_down(80, 60000);
+    CHECK(s_n_events == 1);
+
+    printf("一直有新高（讀值一直往上爬）→ 從第一次超過門檻起最多等 60 秒，用當下的水位確認\n");
+    reset_all();
+    put_down(20, 5000);
+    uint32_t start = s_now;
+    for (int i = 1; i <= 700; i++) {
+        put_down(20 + 0.1f * i, 100);   // 每秒 +1%，一直都是新高
+        if (s_n_events) {
+            break;
+        }
+    }
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_REFILL);
+    CHECK(near(s_events[0].before_pct, 20));
+    CHECK(s_now - start >= 60000 && s_now - start <= 64000);   // 3 秒超過門檻 + 60 秒
+    CHECK(baseline_is(s_events[0].after_pct));
+}
+
+static void t_refill_two_stage(void)
+{
+    printf("分兩次倒，中間停 > 8 秒 → 兩筆加水 30→50、50→70\n");
+    reset_all();
+    put_down(30, 5000);
+    for (int i = 1; i <= 10; i++) put_down(30 + 2.0f * i, 300);
+    put_down(50, 9000);
+    for (int i = 1; i <= 10; i++) put_down(50 + 2.0f * i, 300);
+    put_down(70, 20000);
+    CHECK(s_n_events == 2 && count_kind(CUP_EVT_REFILL) == 2);
+    CHECK(near(s_events[0].before_pct, 30) && near(s_events[0].after_pct, 50));
+    CHECK(near(s_events[1].before_pct, 50) && near(s_events[1].after_pct, 70));
+
+    printf("分兩次倒，中間停 < 8 秒 → 一筆加水 30→70\n");
+    reset_all();
+    put_down(30, 5000);
+    for (int i = 1; i <= 10; i++) put_down(30 + 2.0f * i, 300);
+    put_down(50, 6000);
+    for (int i = 1; i <= 10; i++) put_down(50 + 2.0f * i, 300);
+    put_down(70, 20000);
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_REFILL);
+    CHECK(near(s_events[0].before_pct, 30) && near(s_events[0].after_pct, 70));
+}
+
+static void t_refill_overshoot(void)
+{
+    printf("倒水濺起／手靠近，讀值衝到 85%% 又落回 70%% → 加水 50→70（用確認當下的水位），之後沒有假的喝水\n");
+    reset_all();
+    put_down(50, 5000);
+    put_down(85, 500);
+    put_down(78, 500);
+    put_down(70, 30000);
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_REFILL);
+    CHECK(near(s_events[0].before_pct, 50) && near(s_events[0].after_pct, 70));
+    put_down(70, 60000);
+    CHECK(s_n_events == 1 && count_kind(CUP_EVT_DRINK) == 0 && baseline_is(70));
+
+    printf("衝高之後 8 秒內還在往下掉 → B 是確認當下的水位\n");
+    reset_all();
+    put_down(50, 5000);
+    put_down(80, 1000);
+    for (int i = 1; i <= 10; i++) put_down(80 - 1.0f * i, 500);   // 5 秒慢慢落回 70
+    put_down(70, 20000);
+    CHECK(s_n_events == 1 && near(s_events[0].after_pct, 70));
+    CHECK(count_kind(CUP_EVT_DRINK) == 0);
+}
+
+static void t_refill_doze_wake(void)
+{
+    printf("休眠中倒水，倒到一半（量到 38%%）杯子被倒水震醒 → 放穩後一筆加水 30→60（從倒水前算）\n");
+    reset_all();
+    put_down(30, 31000);
+    doze_sample(30);
+    doze_sample(30);
+    doze_water(38);
+    CHECK(baseline_is(30));                       // 0.9.9 以前基準會先被推到 38，醒來後只記 38→60
+    cup_event_wake(s_now);
+    run(CUP_POSE_UPRIGHT, true, 50, 2000);       // 倒水時杯子在晃
+    put_down(60, 5000);
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_REFILL && !s_events[0].saw_drinking);
+    CHECK(near(s_events[0].before_pct, 30) && near(s_events[0].after_pct, 60));
+
+    printf("休眠中倒水已經確認（3 筆）→ 醒來後不重複\n");
+    reset_all();
+    put_down(30, 31000);
+    doze_sample(30);
+    doze_sample(60);
+    doze_sample(60);
+    doze_sample(60);
+    CHECK(s_n_events == 1 && near(s_events[0].before_pct, 30) && near(s_events[0].after_pct, 60));
+    cup_event_wake(s_now);
+    run(CUP_POSE_UPRIGHT, true, 60, 1000);
+    put_down(60, 5000);
+    CHECK(s_n_events == 1 && baseline_is(60));
+}
+
+static void t_hand_grip(void)
+{
+    printf("手握著直立的杯子（讀值從 20%% 跳到 45%%，不動 2 秒／5 秒）→ 拿起、放回原來的水位 → 不記\n");
+    static const uint32_t k_grip[] = { 2000, 5000 };
+    for (size_t k = 0; k < 2; k++) {
+        reset_all();
+        put_down(20, 5000);
+        put_down(45, k_grip[k]);
+        lift_no_drink(45, 2000);
+        put_down(20, 10000);
+        CHECK(s_n_events == 0 && baseline_is(20));
+    }
+
+    printf("空杯手握著讀到 40%% → 拿起來、放回去還是空的 → 不記（0.9.9 以前握 2 秒就補記一筆假的加水）\n");
+    reset_all();
+    put_down(0, 5000);
+    put_down(40, 3000);
+    sip(40);
+    put_down(0, 10000);
+    CHECK(s_n_events == 0);
+}
+
+static void t_static_rise_vs_drop(void)
+{
+    printf("待確認的上升和直立不動的下降不會重複計算：倒一點（2%%，不到門檻）後用吸管喝 → 喝水從原本的基準算\n");
+    reset_all();
+    put_down(60, 5000);
+    put_down(62, 3000);
+    put_down(55, STATIC_HOLD_MS + 100);
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_DRINK);
+    CHECK(near(s_events[0].before_pct, 60) && near(s_events[0].after_pct, 55));
+    put_down(55, 70000);
+    CHECK(s_n_events == 1 && baseline_is(55));
+
+    printf("讀值短暫跳高（手碰到）又掉回來、接著用吸管喝 → 喝水 60→55，沒有加水\n");
+    reset_all();
+    put_down(60, 5000);
+    put_down(70, 2000);
+    put_down(60, 2000);
+    put_down(55, STATIC_HOLD_MS + 100);
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_DRINK && near(s_events[0].before_pct, 60));
+    put_down(55, 70000);
+    CHECK(s_n_events == 1);
+}
+
+/* ---- 從電極讀值一路模擬：水位層（cup_water_add_sample）→ 事件偵測，和 main.c 的 live_loop 一樣 ---- */
+static float e0_pct_scale(void)
+{
+    uint16_t e, f;
+    cup_water_get_calibration(&e, &f);
+    return (float)(e - f) / 100.0f;
+}
+
+static uint16_t e0_of(float pct)
+{
+    uint16_t e, f;
+    cup_water_get_calibration(&e, &f);
+    return (uint16_t)lroundf((float)e - pct * e0_pct_scale());
+}
+
+static void tick_e0(cup_pose_t pose, bool moving, uint16_t e0)
+{
+    bool water_ok = pose == CUP_POSE_UPRIGHT && !moving;   // cup_motion_t.water_ok：直立、0.5 秒沒在動
+    cup_water_add_sample(e0, water_ok);
+    float pct = 0.0f;
+    bool fresh = cup_water_get(&pct) && !cup_water_holding();
+    cup_event_t ev;
+    if (cup_event_update(pose, moving, fresh, pct, s_now, &ev)) {
+        record(&ev);
+    }
+    s_now += TICK_MS;
+}
+
+// 讀值 e0 加上 ±1 的雜訊（靜置時的實測雜訊）
+static void run_e0(cup_pose_t pose, bool moving, float pct, uint32_t ms)
+{
+    for (uint32_t t = 0; t < ms; t += TICK_MS) {
+        tick_e0(pose, moving, (uint16_t)(e0_of(pct) + (int)lroundf(noise(1.0f))));
+    }
+}
+
+static void water_layer_begin(void)
+{
+    reset_all();
+    s_rng = 4242;
+    cup_water_set_plug(false, false);
+    uint16_t de, df;
+    cup_water_default_calibration(&de, &df);
+    CHECK(cup_water_set_calibration(de, df));
+    cup_water_pts_t none = { 0 };
+    CHECK(cup_water_set_points(&none));
+    cup_water_add_sample(0, false);   // 清掉水位層的暫存
+}
+
+static void t_water_layer_refill(void)
+{
+    printf("[水位層] 倒 25 秒（讀值一直變、10 秒後水位層放棄等穩定照常更新）→ 剛好一筆加水 30→80（0.9.9 拆成 3 筆）\n");
+    water_layer_begin();
+    run_e0(CUP_POSE_UPRIGHT, false, 30, 6000);
+    float b30 = 0.0f;
+    CHECK(s_n_events == 0 && cup_event_baseline(&b30) && fabsf(b30 - 30) < 1.0f);
+    int forced = 0;
+    for (int i = 1; i <= 250; i++) {
+        run_e0(CUP_POSE_UPRIGHT, false, 30 + 50.0f * (float)i / 250.0f, 100);
+        if (!cup_water_holding()) forced++;
+    }
+    CHECK(forced >= 80);                    // 倒水的後半段水位層真的在照常更新（約 9 秒；0.9.9 在這裡倒到一半就記一筆）
+    CHECK(s_n_events == 0);
+    run_e0(CUP_POSE_UPRIGHT, false, 80, 30000);
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_REFILL && s_events[0].stationary);
+    CHECK(fabsf(s_events[0].before_pct - 30) < 1.5f && fabsf(s_events[0].after_pct - 80) < 1.5f);
+    run_e0(CUP_POSE_UPRIGHT, false, 80, 60000);
+    CHECK(s_n_events == 1);
+
+    printf("[水位層] 倒水 3 秒後拿起來、放回 → 拿起時不記，放穩後一筆加水 30→60\n");
+    water_layer_begin();
+    run_e0(CUP_POSE_UPRIGHT, false, 30, 6000);
+    for (int i = 1; i <= 20; i++) {
+        run_e0(CUP_POSE_UPRIGHT, false, 30 + 1.5f * i, 100);
+    }
+    run_e0(CUP_POSE_UPRIGHT, false, 60, 3000);
+    CHECK(s_n_events == 0);
+    run_e0(CUP_POSE_UPRIGHT, true, 60, 500);
+    run_e0(CUP_POSE_TILTED, true, 60, 2000);
+    run_e0(CUP_POSE_UPRIGHT, true, 60, 500);
+    CHECK(s_n_events == 0);
+    run_e0(CUP_POSE_UPRIGHT, false, 60, 6000);
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_REFILL && !s_events[0].stationary);
+    CHECK(fabsf(s_events[0].before_pct - 30) < 1.5f && fabsf(s_events[0].after_pct - 60) < 1.5f);
+
+    printf("[水位層] 手握著空杯（讀值爬到約 40%%，握 2 秒）→ 拿起、放回 → 不記\n");
+    water_layer_begin();
+    run_e0(CUP_POSE_UPRIGHT, false, 0, 6000);
+    for (int i = 1; i <= 10; i++) {
+        run_e0(CUP_POSE_UPRIGHT, false, 4.0f * i, 100);   // 手靠上去
+    }
+    run_e0(CUP_POSE_UPRIGHT, false, 40, 2000);
+    run_e0(CUP_POSE_UPRIGHT, true, 40, 500);
+    run_e0(CUP_POSE_TILTED, true, 40, 1500);
+    run_e0(CUP_POSE_UPRIGHT, true, 20, 500);
+    run_e0(CUP_POSE_UPRIGHT, false, 0, 10000);
+    CHECK(s_n_events == 0);
+    cup_water_add_sample(0, false);
+}
+
+static void t_pause(void)
+{
+    printf("校正工具在用（暫停）：倒水、倒掉、拿來拿去都不記；恢復後第一次放穩只建立基準\n");
+    reset_all();
+    put_down(50, 5000);
+    cup_event_set_paused(true);
+    CHECK(cup_event_paused() && !cup_event_baseline(&(float){ 0 }));
+    lift_no_drink(50, 3000);
+    put_down(90, 20000);
+    sip(90);
+    put_down(10, 20000);
+    CHECK(s_n_events == 0);
+    cup_event_set_paused(false);
+    CHECK(!cup_event_paused());
+    put_down(10, 5000);
+    CHECK(s_n_events == 0 && baseline_is(10));
+    sip(10);
+    put_down(5, 5000);                       // 恢復後照常偵測
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_DRINK && near(s_events[0].before_pct, 10));
+
+    printf("暫停中有待確認的上升 → 清掉，不記\n");
+    reset_all();
+    put_down(50, 5000);
+    put_down(70, 3000);
+    cup_event_set_paused(true);
+    put_down(70, 20000);
+    cup_event_set_paused(false);
+    put_down(70, 20000);
+    CHECK(s_n_events == 0 && baseline_is(70));
+
+    printf("寫入校正值（cup_event_reset）：拿起中、加水確認中都清掉，之後第一次放穩只建立基準\n");
+    reset_all();
+    put_down(50, 5000);
+    put_down(70, 3000);
+    cup_event_reset();
+    put_down(75, 20000);
+    CHECK(s_n_events == 0 && baseline_is(75));
+    sip(75);
+    cup_event_reset();
+    put_down(40, 5000);
+    CHECK(s_n_events == 0 && baseline_is(40));
+}
+
+static void t_plug_rebase(void)
+{
+    printf("[水位層] 插拔線、插線校正有誤差（插著時多 4.4%%）→ 放 15 秒不記；拔掉也不記；基準跟著平移\n");
+    water_layer_begin();
+    // 插線校正：e/f = 沒插線的空杯／滿杯，ep/fp = 插著線的；實際插著線的讀值 = 沒插線 − 20（校正有誤差）
+    cup_plug_cal_t pc = { .valid = true, .e = 705.0f, .f = 541.0f, .ep = 690.0f, .fp = 530.0f };
+    CHECK(cup_water_set_plug_cal(&pc));
+    const uint16_t off = 20;
+    run_e0(CUP_POSE_UPRIGHT, false, 50, 6000);
+    float b0 = 0.0f;
+    CHECK(cup_event_baseline(&b0) && fabsf(b0 - 50) < 1.0f);
+    cup_water_set_plug(true, false);
+    CHECK(cup_event_paused());
+    cup_detect_t d;
+    cup_event_detect(s_now, &d);
+    CHECK(d.phase == CUP_DETECT_PAUSED);
+    for (int i = 0; i < 150; i++) {
+        tick_e0(CUP_POSE_UPRIGHT, false, (uint16_t)(e0_of(50) - off + (int)lroundf(noise(1.0f))));
+    }
+    float pct = 0.0f;
+    CHECK(cup_water_get(&pct) && pct - 50.0f > 3.5f);      // 插著線的水位多了 3.5% 以上（不平移就是假的加水）
+    CHECK(!cup_event_paused());
+    float b1 = 0.0f;
+    CHECK(cup_event_baseline(&b1) && fabsf(b1 - pct) < 1.0f);
+    CHECK(s_n_events == 0);
+    cup_water_set_plug(false, false);
+    run_e0(CUP_POSE_UPRIGHT, false, 50, 15000);
+    CHECK(s_n_events == 0);
+    CHECK(cup_event_baseline(&b1) && fabsf(b1 - 50) < 1.0f);
+
+    printf("[水位層] 插線時已經在確認加水（50→60）→ 起點 P 一起平移，加水的量還是約 10%%\n");
+    run_e0(CUP_POSE_UPRIGHT, false, 60, 2000);
+    cup_water_set_plug(true, false);
+    for (int i = 0; i < 200; i++) {
+        tick_e0(CUP_POSE_UPRIGHT, false, (uint16_t)(e0_of(60) - off + (int)lroundf(noise(1.0f))));
+    }
+    CHECK(s_n_events == 1 && s_events[0].kind == CUP_EVT_REFILL);
+    CHECK(fabsf((s_events[0].after_pct - s_events[0].before_pct) - 10.0f) < 1.5f);
+    cup_water_set_plug(false, false);
+    run_e0(CUP_POSE_UPRIGHT, false, 60, 15000);
+    CHECK(s_n_events == 1);
+
+    printf("[水位層] 插線之後還沒放穩就拿起來喝（傾斜過）→ 基準重來，放穩後只建立基準、不記\n");
+    s_n_events = 0;
+    cup_motion_t mo;
+    cup_water_set_plug(true, false);
+    cup_motion_update(0.7071f, 0.0f, 0.7071f, 0, 0, 0, s_now, &mo);   // 傾斜 45°（水位層看 IMU 的姿態）
+    for (int i = 0; i < 30; i++) {
+        tick_e0(CUP_POSE_DRINKING, true, e0_of(55));
+    }
+    cup_motion_update(0.0f, 0.0f, 1.0f, 0, 0, 0, s_now, &mo);
+    for (int i = 0; i < 100; i++) {
+        tick_e0(CUP_POSE_UPRIGHT, false, (uint16_t)(e0_of(40) - off + (int)lroundf(noise(1.0f))));
+    }
+    CHECK(s_n_events == 0 && cup_event_baseline(&b1));
+    CHECK(cup_water_get(&pct) && fabsf(b1 - pct) < 1.0f);
+
+    // 後面的測試不受影響
+    cup_water_set_plug(false, false);
+    cup_plug_cal_t clear = { 0 };
+    CHECK(cup_water_set_plug_cal(&clear));
+    run_e0(CUP_POSE_UPRIGHT, false, 40, 3000);
+    cup_water_add_sample(0, false);
+    reset_all();
+}
+
+static cup_detect_t detect_now(void)
+{
+    cup_detect_t d;
+    cup_event_detect(s_now, &d);
+    return d;
+}
+
+static void t_detect(void)
+{
+    printf("0x09 DETECT：階段、參考水位、目前水位、倒數秒數\n");
+    reset_all();
+    cup_detect_t d = detect_now();
+    CHECK(d.phase == CUP_DETECT_LIFTED && !d.have_ref);   // 還沒有任何資料
+    put_down(50, 1000);
+    d = detect_now();
+    CHECK(d.phase == CUP_DETECT_SETTLING && !d.have_ref && d.countdown_s == 2);   // 放穩 3 秒，已經過 1 秒
+    put_down(50, 4000);
+    d = detect_now();
+    CHECK(d.phase == CUP_DETECT_IDLE && d.have_ref && near(d.ref_pct, 50) && near(d.level_pct, 50));
+    CHECK(d.countdown_s == CUP_DETECT_COUNTDOWN_NONE);
+
+    printf("    拿起 → lifted（喝的時候 saw_drinking）→ 放下 settling 倒數 → 喝水事件後 idle\n");
+    run(CUP_POSE_TILTED, true, 50, 500);
+    d = detect_now();
+    CHECK(d.phase == CUP_DETECT_LIFTED && !d.saw_drinking && near(d.ref_pct, 50) && d.countdown_s == CUP_DETECT_COUNTDOWN_NONE);
+    run(CUP_POSE_DRINKING, true, 50, 1000);
+    d = detect_now();
+    CHECK(d.phase == CUP_DETECT_LIFTED && d.saw_drinking);
+    run(CUP_POSE_UPRIGHT, true, 50, 500);
+    put_down(45, 1000);
+    d = detect_now();
+    CHECK(d.phase == CUP_DETECT_SETTLING && d.saw_drinking && near(d.ref_pct, 50) && d.countdown_s == 2);
+    put_down(45, 3000);
+    CHECK(s_n_events == 1);
+    d = detect_now();
+    CHECK(d.phase == CUP_DETECT_IDLE && !d.saw_drinking && near(d.ref_pct, 45) && near(d.level_pct, 45));
+
+    printf("    拿起放回、沒有變化 → result_none 1 秒，再回到 idle\n");
+    lift_no_drink(45, 1000);
+    put_down(45, 3000);
+    d = detect_now();
+    CHECK(d.phase == CUP_DETECT_SETTLING && d.countdown_s == 0);   // 下一筆就結算
+    put_down(45, 500);                       // 第 3 秒結算：沒有事件
+    d = detect_now();
+    CHECK(d.phase == CUP_DETECT_RESULT_NONE && s_n_events == 1);
+    put_down(45, 1000);
+    d = detect_now();
+    CHECK(d.phase == CUP_DETECT_IDLE);
+
+    printf("    直立不動倒水 → rise_pending（參考 = 起點 P、倒數到確認）→ 加水事件後 idle\n");
+    put_down(60, 2000);
+    d = detect_now();
+    CHECK(d.phase == CUP_DETECT_RISE_PENDING && near(d.ref_pct, 45) && near(d.level_pct, 60));
+    CHECK(d.countdown_s == 6);
+    put_down(60, 6500);
+    CHECK(s_n_events == 2 && s_events[1].kind == CUP_EVT_REFILL);
+    d = detect_now();
+    CHECK(d.phase == CUP_DETECT_IDLE && near(d.ref_pct, 60));
+
+    printf("    直立不動下降 → drop_pending（倒數到確認）；回來 → result_none\n");
+    put_down(55, 2000);
+    d = detect_now();
+    CHECK(d.phase == CUP_DETECT_DROP_PENDING && near(d.ref_pct, 60) && near(d.level_pct, 55) && d.countdown_s == 6);
+    put_down(60, 200);
+    d = detect_now();
+    CHECK(d.phase == CUP_DETECT_RESULT_NONE);
+
+    printf("    暫停 → paused；恢復 → 基準清掉，放穩後 idle\n");
+    cup_event_set_paused(true);
+    d = detect_now();
+    CHECK(d.phase == CUP_DETECT_PAUSED && d.countdown_s == CUP_DETECT_COUNTDOWN_NONE);
+    cup_event_set_paused(false);
+    put_down(60, 5000);
+    d = detect_now();
+    CHECK(d.phase == CUP_DETECT_IDLE && near(d.ref_pct, 60));
+
+    printf("    編碼：bits 2..0 階段、3 saw、11..4 參考、19..12 目前、25..20 倒數、31..26 = 0\n");
+    cup_detect_t e = { .phase = CUP_DETECT_SETTLING, .saw_drinking = true, .have_ref = true, .ref_pct = 60.0f,
+                       .have_level = true, .level_pct = 55.4f, .countdown_s = 2 };
+    uint32_t v = cup_detect_encode(&e);
+    CHECK((v & 0x7) == 2 && ((v >> 3) & 1) == 1);
+    CHECK(((v >> 4) & 0xFF) == 120 && ((v >> 12) & 0xFF) == 111);
+    CHECK(((v >> 20) & 0x3F) == 2 && (v >> 26) == 0);
+    e = (cup_detect_t){ .phase = CUP_DETECT_RESULT_NONE, .countdown_s = CUP_DETECT_COUNTDOWN_NONE,
+                        .have_ref = false, .ref_pct = 50.0f, .have_level = true, .level_pct = 150.0f };
+    v = cup_detect_encode(&e);
+    CHECK((v & 0x7) == 6 && ((v >> 3) & 1) == 0 && ((v >> 4) & 0xFF) == 0 && ((v >> 12) & 0xFF) == 200);
+    CHECK(((v >> 20) & 0x3F) == 63 && (v >> 26) == 0);
+}
 #else
 static void t_static_disabled(void)
 {
@@ -964,31 +1500,43 @@ static void t_static_disabled(void)
 
 static void t_status(void)
 {
-    printf("Device Status：11 bytes，位址是顯示順序（最高位元組在前），byte 10 = 旗標\n");
+    printf("Device Status：13 bytes，位址是顯示順序（最高位元組在前），byte 10 = 旗標，bytes 11..12 = 滿杯 mL（0.9.10）\n");
     // NimBLE 給的位址是最低位元組在前：58:E6:C5:12:E0:CE → CE E0 12 C5 E6 58
     const uint8_t addr_le[6] = { 0xCE, 0xE0, 0x12, 0xC5, 0xE6, 0x58 };
-    const uint8_t want[CUP_STATUS_LEN] = { 87, 0, 4, 0, 0x58, 0xE6, 0xC5, 0x12, 0xE0, 0xCE, 0x03 };
+    const uint8_t want[CUP_STATUS_LEN] = { 87, 0, 4, 0, 0x58, 0xE6, 0xC5, 0x12, 0xE0, 0xCE, 0x03, 0x2C, 0x01 };
     uint8_t out[CUP_STATUS_LEN];
     for (int i = 0; i < CUP_STATUS_LEN; i++) {
         out[i] = 0xAA;
     }
-    CHECK(CUP_STATUS_LEN == 11);
-    CHECK(cup_status_encode(87, 0, 4, 0, addr_le, cup_charge_flags(CUP_CHARGE_YES), out) == 11);
+    CHECK(CUP_STATUS_LEN == 13);
+    CHECK(cup_status_encode(87, 0, 4, 0, addr_le, cup_charge_flags(CUP_CHARGE_YES), 300, out) == 13);
     for (int i = 0; i < CUP_STATUS_LEN; i++) {
         CHECK(out[i] == want[i]);
     }
-    CHECK(cup_status_encode(87, 0, 4, 0, addr_le, cup_charge_flags(CUP_CHARGE_NO), out) == 11 && out[10] == 0x02);
-    CHECK(cup_status_encode(87, 0, 4, 0, addr_le, cup_charge_flags(CUP_CHARGE_UNKNOWN), out) == 11 && out[10] == 0x00);
+    // 前 11 bytes 和 0.9.9 一樣：只讀 10／11 bytes 的舊 App 不受影響
+    CHECK(cup_status_encode(87, 0, 4, 0, addr_le, cup_charge_flags(CUP_CHARGE_NO), 0, out) == 13 && out[10] == 0x02);
+    CHECK(out[11] == 0 && out[12] == 0);   // 只有兩點校正 → 0
+    CHECK(cup_status_encode(87, 0, 4, 0, addr_le, cup_charge_flags(CUP_CHARGE_UNKNOWN), 0x1234, out) == 13 && out[10] == 0x00);
+    CHECK(out[11] == 0x34 && out[12] == 0x12);
 
-    printf("Device Status：位址還沒準備好 → 只有 4 bytes（不送全 0 的假位址，旗標也不送）\n");
+    printf("Device Status：位址還沒準備好 → 只有 4 bytes（不送全 0 的假位址，旗標、滿杯 mL 也不送）\n");
     for (int i = 0; i < CUP_STATUS_LEN; i++) {
         out[i] = 0xAA;
     }
-    CHECK(cup_status_encode(0xFF, 0, 4, 0, NULL, cup_charge_flags(CUP_CHARGE_YES), out) == 4);
+    CHECK(cup_status_encode(0xFF, 0, 4, 0, NULL, cup_charge_flags(CUP_CHARGE_YES), 300, out) == 4);
     CHECK(out[0] == 0xFF && out[1] == 0 && out[2] == 4 && out[3] == 0);
     for (int i = 4; i < CUP_STATUS_LEN; i++) {
         CHECK(out[i] == 0xAA);   // 後面不動
     }
+
+    printf("滿杯 mL：有電子秤對照表 = full_ml，清掉 → 0\n");
+    cup_water_pts_t keep;
+    cup_water_get_points(&keep);
+    cup_water_pts_t p = { .n = 3, .full_ml = 250, .e0 = { 700, 620, 540 }, .ml = { 0, 120, 260 } };
+    CHECK(cup_water_set_points(&p) && cup_water_full_ml() == 250);
+    cup_water_pts_t none = { 0 };
+    CHECK(cup_water_set_points(&none) && cup_water_full_ml() == 0);
+    CHECK(cup_water_set_points(&keep));
 }
 
 static void t_calibration(void)
@@ -1516,6 +2064,17 @@ int main(void)
     t_static_and_lift();
     t_doze_static();
     t_small_drop_accumulate();
+    t_refill_pickup();
+    t_refill_long_pour();
+    t_refill_two_stage();
+    t_refill_overshoot();
+    t_refill_doze_wake();
+    t_hand_grip();
+    t_static_rise_vs_drop();
+    t_water_layer_refill();
+    t_pause();
+    t_plug_rebase();
+    t_detect();
 #else
     t_static_disabled();
 #endif

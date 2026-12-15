@@ -85,6 +85,11 @@
 #define ATTITUDE_EVERY          2       // 每 200 ms 送一次 ATTITUDE、WATER_LIVE（5 次/秒；WATER_LIVE 只在直立時送）
 #define PRINT_EVERY             5       // 每 500 ms 序列埠印一行
 #define WATER_EVERY             10      // 每 1 秒送一次 WATER、POSE（姿態改變時會立刻送 POSE）
+// 0x09 DETECT（0.9.10，喝水偵測的進度）：階段改變馬上送（和上一筆至少隔 DETECT_MIN_GAP_MS，來回跳時不洗版），
+// 拿起中／確認中／暫停中每 DETECT_EVERY_MS 送一次；放著（idle）只在改變時送。休眠中只在改變時送。
+// App 1.1.9 以前每收到一筆不認得的封包就寫一次 1-byte ACK、寫一行 log，所以平均不超過每秒 1 筆
+#define DETECT_EVERY_MS         1000
+#define DETECT_MIN_GAP_MS       300
 #define LED_DEMO                0       // 1 = 開機時跑一次 RGB LED 燈號測試（測試期間不套用下面的亮燈規則）；0 = 關掉
 // 亮燈規則（0.9.1 起，見 led_policy）
 #define LED_TZ_OFFSET_S         (8 * 3600)  // 時區：台灣 UTC+8（App 對時給的是 UTC）
@@ -1351,6 +1356,7 @@ static void afe_cmd_poll(void)
     vTaskDelay(pdMS_TO_TICKS(50));   // 等幾個取樣週期，舊設定的讀值先過去
     printf("[電極] AFE 指令：電極0 充電電流 %u µA、充電時間代碼 %u（0 = 全域）%s\n", cdc, cdt,
            err == ESP_OK && err2 == ESP_OK ? "" : "，寫入失敗");
+    cup_event_reset();   // 讀值的比例整個變了：舊的基準不能比（0.9.10）
     tool_cmd_afe_done(err == ESP_OK && err2 == ESP_OK);
 }
 
@@ -1748,9 +1754,44 @@ static void led_on_pickup(void)
     led_status_set(LED_BLINK_RED);
 }
 
+// 0x09 DETECT（0.9.10）：偵測進度。force = App 剛訂閱（補送）；dozing = 休眠中（只在階段、參考水位、saw_drinking
+// 改變時送；目前水位、倒數秒數不算，不然水位每 5 秒跳 0.5% 就要送一筆）
+static bool s_detect_sent;
+static uint32_t s_detect_value, s_detect_at;
+
+static void detect_poll(bool dozing, bool force)
+{
+    cup_detect_t d;
+    cup_event_detect(drink_log_clock_ms(), &d);
+    uint32_t v = cup_detect_encode(&d);
+    uint32_t now = uptime_ms();
+    uint8_t last_phase = (uint8_t)(s_detect_value & 0x7u);
+    bool changed = !s_detect_sent || (uint8_t)d.phase != last_phase;
+    bool active = d.phase >= CUP_DETECT_LIFTED && d.phase <= CUP_DETECT_PAUSED;
+    const uint32_t doze_mask = ~((0x3Fu << 20) | (0xFFu << 12));   // 不看倒數秒數、目前水位
+    bool due;
+    if (force) {
+        due = true;
+    } else if (dozing) {
+        due = !s_detect_sent || (v & doze_mask) != (s_detect_value & doze_mask);
+    } else if (changed) {
+        due = !s_detect_sent || now - s_detect_at >= DETECT_MIN_GAP_MS;
+    } else {
+        due = active && now - s_detect_at >= DETECT_EVERY_MS;
+    }
+    if (!due) {
+        return;
+    }
+    ble_cup_send_detect(v);   // 沒有 App 訂閱就不送（訂閱後會補送）
+    s_detect_sent = true;
+    s_detect_value = v;
+    s_detect_at = now;
+}
+
 // 休眠中量水位：連讀 10 筆（每筆隔 20 ms），夠穩定才用平均更新水位（cup_water_add_burst）。杯子不是直立時不更新水位。
-// 直立時休眠中的讀值視為「穩定」，套用直立不動的規則（cup_state.c）：水位上升只更新基準
-// （杯子放著不動時有人倒水進去）；下降 ≥ 門檻而且連續好幾筆 → 喝水事件（用吸管喝），存 flash、有連線就送
+// 直立時休眠中的讀值視為「穩定」，套用直立不動的規則（cup_state.c）：水位上升、倒完了 → 加水事件（杯子放著不動時
+// 有人倒水進去；還沒確認就被拿起來，醒來後的過程從倒水前的水位結算）；下降 ≥ 門檻而且連續好幾筆 → 喝水事件（用吸管喝），
+// 存 flash、有連線就送
 static void doze_measure_water(bool upright)
 {
     if (!s_mpr_ready) {
@@ -1825,6 +1866,7 @@ static void doze_loop(uint32_t idle_ms, const cup_motion_t *last)
             }
             ble_cup_send_pose(last->tilt_deg, (uint8_t)last->pose, false);
             ble_cup_send_attitude(last->pitch_deg, last->roll_deg);
+            detect_poll(true, true);
             last_keepalive = now;
         }
         if (now - last_keepalive >= DOZE_KEEPALIVE_MS) {
@@ -1850,6 +1892,7 @@ static void doze_loop(uint32_t idle_ms, const cup_motion_t *last)
         } else {
             battery_check_usb();
         }
+        detect_poll(true, false);   // 休眠中只在改變時送（加水／喝水確認中、插拔線）
 #if DEEP_SLEEP_ENABLE
         if (ble_cup_state() == BLE_CUP_ADVERTISING && !usb_host_connected() && now - start >= DEEP_SLEEP_AFTER_MS) {
             enter_deep_sleep();   // 不會返回
@@ -1898,7 +1941,8 @@ static void print_live_header(void)
     printf("BLE 名稱：%s　｜　水位只在直立靜止時更新，「水位%%」後面的 * 代表沿用上一次的值；「即時%%」= 送給 App 的即時水位（直立就更新，只給畫面用）\n",
            ble_cup_name()[0] ? ble_cup_name() : "（BLE 未啟動）");
     printf("喝水偵測：基準水位 %s%s　｜　未確認的事件 %" PRIu32 " 筆（App 回 ACK 後才從 flash 刪除）\n",
-           f_base, cup_event_in_episode() ? "（杯子拿起中）" : "", drink_log_pending());
+           f_base, cup_event_paused() ? "（暫停偵測：校正工具在用／插拔線後等讀值穩定）"
+                   : cup_event_in_episode() ? "（杯子拿起中）" : "", drink_log_pending());
     print_col("時間(s)", W_TIME, true);
     print_col("電極0", W_E, true);
     print_col("電極1", W_E, true);
@@ -1993,6 +2037,8 @@ static void live_loop(void)
         });
 
         // ---- 喝水／加水事件（沒有 IMU 時看不出拿起放下，不偵測）----
+        // 校正工具在用（60 秒內送過指令，BATLOG 不算）：暫停偵測；開始、結束都清掉基準（0.9.10）
+        cup_event_set_paused(tool_cmd_active());
         if (have_motion) {
             float wpct = 0.0f;
             // have_e：這一輪電極有讀到。讀取失敗時水位是舊值，不拿去偵測（直立不動的規則要「連續好幾筆」都是新量到的）
@@ -2043,6 +2089,13 @@ static void live_loop(void)
         if (state_resend_at != 0 && (int32_t)(now_ms - state_resend_at) >= 0) {
             state_resend_at = 0;
             ble_cup_send_state(CUP_STATE_ACTIVE, (now_ms - active_since_ms) / 1000);
+            if (have_motion) {
+                detect_poll(false, true);
+            }
+        }
+        // 偵測進度（0.9.10，0x09）：沒有 IMU 時不偵測，也不送
+        if (have_motion) {
+            detect_poll(false, false);
         }
 
         // ---- 休眠判斷 ----

@@ -1004,12 +1004,14 @@ static void plug_poll(void)
         c = s_pending_pcal_val;
         portEXIT_CRITICAL(&s_lock);
         (void)cup_water_set_plug_cal(&c);   // 指令那邊驗證過了
+        cup_event_reset();                  // 插著線時的換算變了：舊的基準不能比（0.9.10）
         s_pending_pcal = false;
     }
     if (s_pending_plug_reset) {
         cup_plug_offsets_t none = { 0 };
         cup_water_set_plug_offsets(&none);
         (void)cup_water_plug_learned();
+        cup_event_reset();
         s_pending_plug_reset = false;
     }
     if (cup_water_plug_learned()) {
@@ -1047,11 +1049,14 @@ void tool_cmd_feed(const tool_sample_t *s)
     portEXIT_CRITICAL(&s_lock);
     if (apply_p) {
         (void)cup_water_set_points(&p);   // 工具那邊驗證過了
+        ble_cup_refresh_status();         // Device Status 的滿杯 mL 跟著變（0.9.10）
     }
     if (apply || apply_p) {
         if (apply) {
             (void)cup_water_set_calibration(e, f);   // 工具那邊驗證過了
         }
+        // 換算方式變了，舊的基準和新的水位不能比：清掉，下一次放穩只建立基準、不產生事件（0.9.10）
+        cup_event_reset();
         portENTER_CRITICAL(&s_lock);
         s_applied_seq++;
         portEXIT_CRITICAL(&s_lock);

@@ -92,24 +92,48 @@
                                         // 取 3；也避免量測間隔被拉長時，只靠 2 筆就滿足「持續 8 秒」
 #endif
 
-// 直立不動時水位上升也算加水（韌體 0.6.0：杯子放在桌上，直接把水倒進去，沒有被拿起）。
-// 基準照舊跟著水位往上走（喝水的計算完全不變），另外記住「這段上升是從哪個水位開始的」（起點）：
-// 水位比起點高 ≥ EVT_STATIC_RISE_PCT，而且「連續 EVT_STATIC_MIN_SAMPLES 筆」又「持續 EVT_STATIC_HOLD_MS」
-// 都是，才產生一筆加水事件（A = 起點、B = 這段期間看過的最高水位）。
+// 直立不動時水位上升也算加水（韌體 0.6.0 起：杯子放在桌上，直接把水倒進去，沒有被拿起；0.9.10 改寫確認規則）。
+// 水位比基準高時記下起點 P（上升之前的基準）。確認之前基準一直留在 P、不往上推（喝水、拿起來的過程都從 P 算）：
+//   確認：水位 ≥ P + EVT_STATIC_RISE_PCT「連續 EVT_STATIC_MIN_SAMPLES 筆、持續 EVT_STATIC_HOLD_MS」，
+//         而且已經 EVT_STATIC_HOLD_MS 沒有「新高」（比上一次新高再高 ≥ EVT_STATIC_RISE_NEWHIGH_PCT）= 水倒完、停了
+//         → 一筆加水 A = P、B = 確認當下的水位（不是看過的最高值），之後基準 = B
+//   一直有新高（倒很久、慢慢倒）：從第一次超過門檻起等到 EVT_STATIC_RISE_MAX_WAIT_MS 就用當下的水位確認
+//   還沒確認就離開穩定（拿起、移動、傾斜、休眠醒來）：當場不記任何事件；這段過程的基準 A 就是 P，
+//         放穩後照拿起放回的規則結算：B ≥ P + 3% → 加水（saw_drinking 照常，App 會提示「可能漏記一次喝水」）、
+//         B ≤ P − 3% → 喝水、其他不記
+//   一直沒高於門檻（或超過之後又掉回門檻以下）超過 EVT_STATIC_RISE_WINDOW_MS：當成漂移或手碰到，不記，
+//         基準接受目前的水位（只往上；漂移要被接受，不然累積到 3% 會變成假的加水）
+// 為什麼這樣改（0.9.9 以前的問題）：
+//   - 以前基準馬上跟著往上推：倒完水、還沒確認就拿起來 → 加水整筆漏掉（過程的基準已經是倒完的水位）
+//   - 以前「連續高於門檻 2 秒就在拿起時補記加水」：手握著杯子時空杯會讀到 10～77%（HANDOFF 第 8 點），
+//     握著不動 2 秒再拿起來就變成假的加水 → 拿掉，改成放穩後結算
+//   - 倒水超過 10 秒（水位層放棄等穩定、每筆照常更新）時，倒到一半就滿 8 秒 → 一次倒水拆成兩筆；
+//     現在要「沒有新高」8 秒才確認，倒水中一直有新高
+//   - 以前 B = 看過的最高水位：倒水濺起、手靠近電極讀值會衝高，落回來之後又被直立不動的下降當成喝水（假的喝水）
+//   - 休眠中量到倒水的一半就把基準往上推，醒來後只算得到後半
+// 代價（寧可少記、不要亂記）：倒完水 8 秒內就用吸管喝掉一些，只會記一筆淨加水（喝的那一口不記）
 #ifndef EVT_STATIC_RISE_ENABLE
 #define EVT_STATIC_RISE_ENABLE  EVT_STATIC_DROP_ENABLE   // 預設和「直立不動下降」一起開關
 #endif
 #ifndef EVT_STATIC_RISE_PCT
-#define EVT_STATIC_RISE_PCT     EVT_MIN_DELTA_PCT   // 比起點高多少（%）才算；預設和拿起來加水同一個門檻
+#define EVT_STATIC_RISE_PCT     EVT_MIN_DELTA_PCT   // 比起點 P 高多少（%）才算；預設和拿起來加水同一個門檻
 #endif
-#ifndef EVT_STATIC_RISE_QUICK_MS
-#define EVT_STATIC_RISE_QUICK_MS 2000   // 還沒滿 EVT_STATIC_HOLD_MS 杯子就被拿起來（倒完水馬上拿去喝）：
-                                        // 已經連續高於門檻這麼久（而且至少 2 筆）就補記加水；更短的當成
-                                        // 手碰到感應區造成的瞬間跳動，不記
+#ifndef EVT_STATIC_RISE_NEWHIGH_PCT
+#define EVT_STATIC_RISE_NEWHIGH_PCT 1.0f    // 比上一次「新高」再高這麼多（%）才算新高（還在倒）；
+                                            // 雜訊約 ±1%，放著不動的小跳動不會一直把確認往後延
+#endif
+#ifndef EVT_STATIC_RISE_MAX_WAIT_MS
+#define EVT_STATIC_RISE_MAX_WAIT_MS 60000   // 從第一次超過門檻起最多等這麼久（一直有新高也確認，用當下的水位）
 #endif
 #ifndef EVT_STATIC_RISE_WINDOW_MS
-#define EVT_STATIC_RISE_WINDOW_MS 60000 // 記下起點後這麼久都沒升到門檻：當成讀值漂移，起點作廢重新記。
-                                        // 倒水是幾秒內的事；漂移要 1 分鐘內升 3% 才會誤判
+#define EVT_STATIC_RISE_WINDOW_MS 60000 // 記下起點後這麼久都沒有（或不再）高於門檻：當成讀值漂移／手碰到，起點作廢，
+                                        // 基準接受目前的水位（只往上）。倒水是幾秒內的事；漂移要 1 分鐘內升 3% 才會誤判
+#endif
+// 0.9.9 的 EVT_STATIC_RISE_QUICK_MS（連續高於門檻 2 秒就在拿起時補記加水）0.9.10 拿掉了，原因見上面
+
+// BLE 0x09 DETECT（0.9.10，只給 App 顯示偵測進度）：放穩後「沒有事件」的結果（result_none）顯示多久
+#ifndef EVT_RESULT_SHOW_MS
+#define EVT_RESULT_SHOW_MS      1000
 #endif
 
 // 充電狀態（推測）：硬體讀不到充電 IC 的狀態，只能看電池電壓的變化（0.9.1 起改寫，見下面「充電狀態」）。
@@ -521,6 +545,11 @@ bool cup_water_e0_to_ml(float e0, float *ml)
     return true;
 }
 
+uint16_t cup_water_full_ml(void)
+{
+    return s_pts.n >= 2 ? s_pts.full_ml : 0;
+}
+
 float cup_water_e0_to_pct(float e0)
 {
     float ml;
@@ -560,6 +589,11 @@ static int s_raw_cnt;               // 0～2：杯子動過就清掉
 static bool s_pend, s_pend_to_plug;
 static float s_pend_pre;
 static int s_pend_kind;
+
+// 插拔時通知事件偵測（0.9.10，在下面「喝水／加水事件」）：插拔那一下讀值跳一截，不能變成事件
+static void evt_plug_begin(bool pre_ok, float pre_pct);
+static void evt_plug_tilted(void);
+static void evt_plug_end(bool reliable, float post_pct);
 
 static int plug_kind(bool pc)
 {
@@ -630,11 +664,16 @@ void cup_water_set_plug(bool plugged, bool computer)
         return;
     }
     int was_kind = plug_kind(s_plug_pc);
-    s_plugged = plugged;
-    s_plug_pc = computer;
     // 插拔前的讀值：最新一次判斷之前的那次穩定
     int i = (s_raw_cnt >= 1 && s_raw_at[0] < s_try_n) ? 0 : 1;
-    s_pend = !s_pcal.valid && s_raw_cnt > i && s_try_n - s_raw_at[i] <= PLUG_PRE_MAX_GAP;
+    bool pre_recent = s_raw_cnt > i && s_try_n - s_raw_at[i] <= PLUG_PRE_MAX_GAP;
+    // 事件偵測用的插拔前水位：同一筆讀值，用插拔前的插線狀態修正（要在改 s_plugged 之前算）；
+    // 沒有夠新的就用目前的水位
+    evt_plug_begin(s_have_water,
+                   cup_water_e0_to_pct(pre_recent ? cup_water_correct(s_raw_v[i]) : s_water_e0));
+    s_plugged = plugged;
+    s_plug_pc = computer;
+    s_pend = !s_pcal.valid && pre_recent;
     s_pend_pre = s_raw_v[i];
     s_pend_to_plug = plugged;
     s_pend_kind = was_kind;
@@ -683,6 +722,7 @@ static void plug_tilted(void)
 {
     s_raw_cnt = 0;
     s_pend = false;
+    evt_plug_tilted();
 }
 
 static void live_snap(float e0);
@@ -720,6 +760,8 @@ static bool water_take(const uint16_t *v, int n, bool force)
     s_water_e0 = cup_water_correct(raw);
     s_have_water = true;
     s_holding = false;
+    // 插拔後第一次有水位：事件偵測把基準平移過去（force = 一直不穩定、放棄等待的值，不可信 → 基準重來）
+    evt_plug_end(!force, cup_water_e0_to_pct(s_water_e0));
     if (!force) {
         // 真的穩定了：即時水位對齊過去，放著時 0x08 和 0x02 是同一個數字。
         // 一直不穩定、放棄等待的更新（force）不對齊：那是倒水中的 1 秒平均，會把即時水位往回拉
@@ -856,10 +898,11 @@ bool cup_water_live_get(float *pct)
 /* ========================================================================== */
 /*  喝水／加水事件                                                              */
 /* ========================================================================== */
+static uint32_t pct_to_half(float pct);   // 0.5% 單位（0～200），0x07 和 0x09 共用，在下面
 // 基準與進行中的過程存在 RTC 記憶體：深度睡眠（若打開）醒來後接著算；斷電重開時清空。
 // 時間（now_ms）由呼叫端提供，main.c 用 RTC 計時器（深度睡眠時也繼續走），過程的開始時間醒來後仍有效
 static RTC_DATA_ATTR bool s_have_base;
-static RTC_DATA_ATTR float s_base_pct;          // 基準水位 A
+static RTC_DATA_ATTR float s_base_pct;          // 基準水位 A（直立不動的上升還沒確認時 = 起點 P，見 track_rise）
 static RTC_DATA_ATTR bool s_episode;            // 是否有進行中的過程（拿起還沒放回穩定）
 static RTC_DATA_ATTR uint32_t s_episode_start;
 static RTC_DATA_ATTR bool s_saw_drinking;
@@ -875,79 +918,187 @@ static void drop_clear(void)
     s_drop_n = 0;
 }
 
-// 直立不動時的上升確認。和下降一樣不放 RTC 記憶體：深度睡眠醒來後從頭確認
-static bool s_rise;                             // 有記住起點
-static float s_rise_from;                       // 起點：基準開始被往上推之前的水位
-static uint32_t s_rise_start;                   // 記下起點的時間
-static int s_rise_n;                            // 已經連續幾筆「比起點高 ≥ 門檻」（0 = 目前沒有）
-static uint32_t s_rise_since;                   // 這一串第一筆的時間
+static void result_none(uint32_t now_ms);
+
+// 下降確認中（超過 1 秒）水位又回到門檻以內：沒有事件（0x09 顯示 result_none；更短的是單筆雜訊，不顯示）
+static void drop_back(uint32_t now_ms)
+{
+    if (s_drop_n > 0 && (uint32_t)(now_ms - s_drop_since) >= 1000) {
+        result_none(now_ms);
+    }
+    drop_clear();
+}
+
+// 直立不動時的上升確認（0.9.10 改寫，規則見上面 EVT_STATIC_RISE_* 的說明）。和下降一樣不放 RTC 記憶體：
+// 深度睡眠醒來後從頭確認。基準在確認之前一直是起點 P（RTC 記憶體裡存的就是 P），醒來後的過程從 P 結算，不會漏
+static bool s_rise;                             // 有待確認的上升（水位比基準高過）
+static float s_rise_from;                       // 起點 P：開始上升之前的基準（確認前基準一直 = P）
+static uint32_t s_rise_start;                   // 記下起點的時間（EVT_STATIC_RISE_WINDOW_MS 從這裡算）
+static int s_rise_n;                            // 已經連續幾筆「≥ P + 門檻」（0 = 目前沒有）
+static uint32_t s_rise_since;                   // 這一串連續高於門檻的第一筆的時間
+static bool s_rise_crossed;                     // 這段上升超過過門檻（BLE 0x09 顯示「加水確認中」）
+static uint32_t s_rise_first;                   // 第一次超過門檻的時間（EVT_STATIC_RISE_MAX_WAIT_MS 從這裡算；事件的開始時間）
+static float s_rise_high;                       // 最近一次「新高」的水位
+static uint32_t s_rise_high_at;                 // 最近一次新高的時間
+
 static void rise_clear(void)
 {
     s_rise = false;
     s_rise_n = 0;
+    s_rise_crossed = false;
 }
 
-// 離開穩定時補記的加水事件，下一次 cup_event_update 回傳（cup_event_wake 沒有回傳事件的管道）
-static bool s_handoff_ready;
-static cup_event_t s_handoff;
+// BLE 0x09 DETECT 顯示用（0.9.10）：最新的穩定水位、「沒有事件」的結果
+static bool s_have_level;
+static float s_level_pct;
+static bool s_result_none;
+static uint32_t s_result_at;
 
-// 離開穩定（拿起、移動、喚醒）時呼叫：加水還沒滿 EVT_STATIC_HOLD_MS、杯子就被動到了。
-// 已經連續高於門檻一小段時間 → 補記一筆加水（常見的情況：倒完水馬上拿起來喝）。
-// 基準不動（已經跟著水位上去了），接下來喝掉的量照常從倒完的水位算起，不會和加水互相抵銷
-static void rise_hand_over(uint32_t now_ms)
+static void result_none(uint32_t now_ms)
 {
-    if (s_rise && s_rise_n >= 2 && (uint32_t)(now_ms - s_rise_since) >= EVT_STATIC_RISE_QUICK_MS) {
-        s_handoff.kind = CUP_EVT_REFILL;
-        s_handoff.before_pct = s_rise_from;
-        s_handoff.after_pct = s_base_pct;
-        s_handoff.saw_drinking = false;
-        s_handoff.too_long = false;
-        s_handoff.stationary = true;
-        s_handoff.start_ms = s_rise_since;
-        s_handoff.end_ms = now_ms;
-        s_handoff_ready = true;
-    }
-    rise_clear();
+    s_result_none = true;
+    s_result_at = now_ms;
 }
 
-// 穩定、沒有進行中的過程時，每一筆水位都看一次（在基準更新之前呼叫）：直立不動時水位上升的規則
+// 暫停偵測（0.9.10）：校正工具在用（cup_event_set_paused），插拔線後等讀值穩定（s_plug_wait）
+static bool s_paused;
+static bool s_plug_wait;                        // 插拔後還沒拿到第一次穩定的水位
+static bool s_plug_pre_ok;                      // 有插拔前的水位
+static float s_plug_pre_pct;                    // 插拔前的水位（用插拔前的插線狀態修正）
+static bool s_plug_tilt;                        // 等待期間杯子傾斜過（可能喝過、倒過水）
+
+// 清掉基準、過程與待確認的上升／下降（不動暫停、插拔等待：那是外面的狀態）
+static void evt_clear(void)
+{
+    s_have_base = false;
+    s_base_pct = 0.0f;
+    s_episode = false;
+    s_episode_start = 0;
+    s_saw_drinking = false;
+    s_still = false;
+    s_still_since = 0;
+    s_drop_n = 0;
+    s_drop_since = 0;
+    rise_clear();
+    s_rise_from = 0.0f;
+    s_rise_start = 0;
+    s_rise_since = 0;
+    s_rise_first = 0;
+    s_rise_high = 0.0f;
+    s_rise_high_at = 0;
+    s_result_none = false;
+}
+
+static float clamp_pct(float pct)
+{
+    return pct < 0.0f ? 0.0f : pct > 100.0f ? 100.0f : pct;
+}
+
+// 插拔線（cup_water_set_plug 偵測到插上／拔掉）：讀值會跳一截，等插拔後第一次穩定的水位再處理，期間暫停
+static void evt_plug_begin(bool pre_ok, float pre_pct)
+{
+    s_plug_wait = true;
+    s_plug_pre_ok = pre_ok;
+    s_plug_pre_pct = pre_pct;
+    s_plug_tilt = false;
+    drop_clear();
+}
+
+static void evt_plug_tilted(void)
+{
+    if (s_plug_wait) {
+        s_plug_tilt = true;
+    }
+}
+
+// 插拔後第一次穩定的水位：插拔那一下水量不會變，前後的差就是讀值跳的量 → 基準、起點 P 一起平移，不產生事件。
+// 中間傾斜過（可能喝過、倒過水）、沒有插拔前的水位、這次是放棄等穩定的值 → 基準重來（下次放穩只建立基準）
+static void evt_plug_end(bool reliable, float post_pct)
+{
+    if (!s_plug_wait) {
+        return;
+    }
+    s_plug_wait = false;
+    if (!s_have_base) {
+        return;
+    }
+    if (!reliable || !s_plug_pre_ok || s_plug_tilt) {
+        evt_clear();
+        return;
+    }
+    float jump = post_pct - s_plug_pre_pct;
+    s_base_pct = clamp_pct(s_base_pct + jump);
+    if (s_rise) {
+        s_rise_from = clamp_pct(s_rise_from + jump);
+        s_rise_high += jump;
+    }
+    if (s_have_level) {
+        s_level_pct = clamp_pct(s_level_pct + jump);
+    }
+    drop_clear();
+}
+
+// 穩定、沒有進行中的過程時，每一筆水位都看一次：直立不動時水位上升的規則。確認時回傳 true（加水事件）。
+// 有待確認的上升時基準一直是起點 P，不往上推；確認時基準 = B
 static bool track_rise(float level, uint32_t now_ms, cup_event_t *out)
 {
-    if (s_rise && s_rise_n == 0 && (uint32_t)(now_ms - s_rise_start) > EVT_STATIC_RISE_WINDOW_MS) {
-        rise_clear();          // 太久沒升到門檻：是漂移，不是加水
-    }
     if (!s_rise) {
-        if (level <= s_base_pct) {
+        if (level <= s_base_pct + 1e-4f) {
             return false;
         }
-        s_rise = true;         // 基準要被往上推了：記下推之前的水位
+        s_rise = true;         // 比基準高：記下起點（就是現在的基準），基準不動
         s_rise_from = s_base_pct;
         s_rise_start = now_ms;
         s_rise_n = 0;
+        s_rise_crossed = false;
+        s_rise_high = level;
+        s_rise_high_at = now_ms;
+    } else if (level >= s_rise_high + EVT_STATIC_RISE_NEWHIGH_PCT - 1e-4f) {
+        s_rise_high = level;   // 新高：還在倒
+        s_rise_high_at = now_ms;
     }
     if (level - s_rise_from < EVT_STATIC_RISE_PCT - 1e-4f) {
-        s_rise_n = 0;          // 還不到門檻（或回到門檻以內）：連續筆數重新算
+        s_rise_n = 0;          // 還不到門檻（或掉回門檻以下）：連續筆數重新算
+        if ((uint32_t)(now_ms - s_rise_start) > EVT_STATIC_RISE_WINDOW_MS) {
+            // 太久沒有高於門檻：漂移或手碰到，不記。基準接受目前的水位（只往上）
+            bool crossed = s_rise_crossed;
+            rise_clear();
+            if (level > s_base_pct) {
+                s_base_pct = level;
+            }
+            if (crossed) {
+                result_none(now_ms);
+            }
+        }
         return false;
     }
     if (s_rise_n == 0) {
         s_rise_since = now_ms;
     }
+    if (!s_rise_crossed) {
+        s_rise_crossed = true;
+        s_rise_first = now_ms;
+    }
     if (s_rise_n < 1000000) {
         s_rise_n++;
     }
-    if (s_rise_n < EVT_STATIC_MIN_SAMPLES || (uint32_t)(now_ms - s_rise_since) < EVT_STATIC_HOLD_MS) {
-        return false;          // 還沒持續夠久
+    bool quiet = (uint32_t)(now_ms - s_rise_since) >= EVT_STATIC_HOLD_MS &&
+                 (uint32_t)(now_ms - s_rise_high_at) >= EVT_STATIC_HOLD_MS;   // 倒完了：持續夠久、而且沒有新高
+    bool capped = (uint32_t)(now_ms - s_rise_first) >= EVT_STATIC_RISE_MAX_WAIT_MS;
+    if (s_rise_n < EVT_STATIC_MIN_SAMPLES || !(quiet || capped)) {
+        return false;
     }
     out->kind = CUP_EVT_REFILL;
     out->before_pct = s_rise_from;
-    // B = 看過的最高水位（基準）。倒完馬上又喝掉一些時，喝掉的部分由下降的規則從這個水位算起，兩筆才接得上
-    out->after_pct = level > s_base_pct ? level : s_base_pct;
+    out->after_pct = level;         // B = 確認當下的水位（不是最高值：倒水濺起、手靠近時的衝高不算）
     out->saw_drinking = false;
     out->too_long = false;
     out->stationary = true;
-    out->start_ms = s_rise_since;   // 水位開始連續高於「起點 + 門檻」的時間
+    out->start_ms = s_rise_first;   // 水位第一次高於「起點 + 門檻」的時間
     out->end_ms = now_ms;
+    s_base_pct = level;
     rise_clear();
+    drop_clear();
     return true;
 }
 
@@ -961,24 +1112,41 @@ static void episode_begin(uint32_t now_ms)
     }
 }
 
+// 離開穩定（拿起、移動、傾斜、喚醒）：還沒確認的下降、上升都交給這段過程結算，當場不記任何事件。
+// 基準沒有往下跟、也沒有往上推（還是 P），過程放穩後從它算起，不會漏也不會重複
+static void leave_still(uint32_t now_ms)
+{
+    s_still = false;
+    drop_clear();
+    rise_clear();
+    episode_begin(now_ms);
+}
+
 // 穩定、沒有進行中的過程時拿到一筆水位（活動中每 100 ms、休眠中每 5 秒）：直立不動的規則
 static bool track_stable(float level, uint32_t now_ms, cup_event_t *out)
 {
-    // 先看是不是加水（要在基準更新之前：起點是「基準被往上推之前」的水位）
-    bool refill = EVT_STATIC_RISE_ENABLE && track_rise(level, now_ms, out);
-    // 上升或持平（杯子放著不動時倒水進去、往上的漂移）：基準跟著走
-    if (!EVT_STATIC_DROP_ENABLE || level >= s_base_pct) {
-        s_base_pct = level;
-        drop_clear();
-        return refill;
+    // 先看是不是加水（有待確認的上升時基準不動，見 track_rise）
+    if (EVT_STATIC_RISE_ENABLE && track_rise(level, now_ms, out)) {
+        return true;
     }
-    if (refill) {
-        return true;           // 這一筆已經產生加水事件；下降留給之後的讀值繼續確認（連續筆數不重算）
+    if (!EVT_STATIC_DROP_ENABLE) {
+        // 0.3.0 的行為：基準跟著水位走（有待確認的上升時留在起點）
+        if (!s_rise) {
+            s_base_pct = level;
+        }
+        return false;
+    }
+    if (level >= s_base_pct) {
+        if (!EVT_STATIC_RISE_ENABLE) {
+            s_base_pct = level;   // 沒有上升的規則：基準照舊跟著往上
+        }
+        drop_back(now_ms);
+        return false;
     }
     // 比基準低：基準不往下跟（小口喝可以累積；這時拿起杯子，過程會用原本的基準結算）
     const float th = EVT_STATIC_DELTA_PCT - 1e-4f;   // 容許浮點誤差，剛好等於門檻也算
     if (s_base_pct - level < th) {
-        drop_clear();          // 還不到門檻（或回到門檻以內）：連續筆數重新算
+        drop_back(now_ms);     // 還不到門檻（或回到門檻以內）：連續筆數重新算
         return false;
     }
     if (s_drop_n == 0) {
@@ -1000,6 +1168,7 @@ static bool track_stable(float level, uint32_t now_ms, cup_event_t *out)
     out->end_ms = now_ms;
     s_base_pct = level;             // 之後（包括拿起來喝）都從 B 算起，不會重複計算
     drop_clear();
+    rise_clear();                   // 待確認的上升（起點 = 原本的基準）作廢：水位已經比起點低了
     return true;
 }
 
@@ -1037,6 +1206,7 @@ static bool settle(float level, uint32_t now_ms, cup_event_t *out)
         if (EVT_STATIC_DROP_ENABLE && level < before) {
             s_base_pct = before;
         }
+        result_none(now_ms);
         return false;
     }
     out->kind = kind;
@@ -1053,29 +1223,22 @@ static bool settle(float level, uint32_t now_ms, cup_event_t *out)
 bool cup_event_update(cup_pose_t pose, bool moving, bool water_fresh, float water_pct,
                       uint32_t now_ms, cup_event_t *out)
 {
+    if (water_fresh) {
+        s_have_level = true;
+        s_level_pct = water_pct;
+    }
+    if (s_paused) {
+        return false;   // 校正工具在用：不偵測（恢復時 cup_event_set_paused 會清掉基準）
+    }
     bool still = (pose == CUP_POSE_UPRIGHT) && !moving;
     if (!still) {
         // 離開穩定（傾斜／飲用中／倒下／移動／姿態未知）：開始或延續一段過程。
         // 放下不到 3 秒又拿起，過程還沒結算，算同一段
-        s_still = false;
-        drop_clear();   // 直立不動時還沒確認的下降交給這段過程結算（基準沒有往下跟，不會漏）
-        rise_hand_over(now_ms);   // 還沒確認的加水：持續夠久的補記一筆（下面回傳）
-        episode_begin(now_ms);
+        leave_still(now_ms);
         if (s_episode && pose == CUP_POSE_DRINKING) {
             s_saw_drinking = true;
         }
-        if (s_handoff_ready) {
-            *out = s_handoff;
-            s_handoff_ready = false;
-            return true;
-        }
         return false;
-    }
-    if (s_handoff_ready) {
-        // cup_event_wake 補記的加水，喚醒後馬上又直立靜止時從這裡送出（這一輪先不看水位，下一輪照常）
-        *out = s_handoff;
-        s_handoff_ready = false;
-        return true;
     }
     if (!s_still) {
         s_still = true;
@@ -1092,9 +1255,11 @@ bool cup_event_update(cup_pose_t pose, bool moving, bool water_fresh, float wate
 
 bool cup_event_doze_water(float water_pct, uint32_t now_ms, cup_event_t *out)
 {
+    s_have_level = true;
+    s_level_pct = water_pct;
     // 休眠中的讀值視為穩定（進入休眠前已經直立靜止 30 秒）。有進行中的過程時不處理：
     // 正常不會發生，留給喚醒後的 cup_event_update 結算
-    if (s_episode) {
+    if (s_paused || s_episode) {
         return false;
     }
     if (!s_have_base) {
@@ -1109,10 +1274,8 @@ bool cup_event_doze_water(float water_pct, uint32_t now_ms, cup_event_t *out)
 
 void cup_event_wake(uint32_t now_ms)
 {
-    s_still = false;
-    drop_clear();   // 休眠中還沒確認的下降交給接下來這段過程結算
-    rise_hand_over(now_ms);
-    episode_begin(now_ms);
+    // 休眠中還沒確認的下降、上升都交給接下來這段過程結算（基準還是原本的 / 起點 P）
+    leave_still(now_ms);
 }
 
 bool cup_event_baseline(float *pct)
@@ -1131,20 +1294,97 @@ bool cup_event_in_episode(void)
 
 void cup_event_reset(void)
 {
-    s_have_base = false;
-    s_base_pct = 0.0f;
-    s_episode = false;
-    s_episode_start = 0;
-    s_saw_drinking = false;
-    s_still = false;
-    s_still_since = 0;
-    s_drop_n = 0;
-    s_drop_since = 0;
-    rise_clear();
-    s_rise_from = 0.0f;
-    s_rise_start = 0;
-    s_rise_since = 0;
-    s_handoff_ready = false;
+    evt_clear();
+    s_have_level = false;
+    s_level_pct = 0.0f;
+    s_plug_wait = false;   // 沒有基準了，插拔後也不用平移（只是 0x09 不再顯示 paused）
+}
+
+void cup_event_set_paused(bool paused)
+{
+    if (paused == s_paused) {
+        return;
+    }
+    s_paused = paused;
+    // 開始、結束都清掉：校正中倒水、倒掉、拿來拿去都不算；結束後第一次放穩只建立基準
+    evt_clear();
+}
+
+bool cup_event_paused(void)
+{
+    return s_paused || s_plug_wait;
+}
+
+// 還要多久（ms）才有結果 → 0x09 的倒數秒數（無條件進位，最多 62）
+static uint8_t countdown_s(int32_t left_ms)
+{
+    if (left_ms < 0) {
+        left_ms = 0;
+    }
+    int32_t s = (left_ms + 999) / 1000;
+    return (uint8_t)(s > CUP_DETECT_COUNTDOWN_MAX ? CUP_DETECT_COUNTDOWN_MAX : s);
+}
+
+static int32_t ms_left(uint32_t since, uint32_t span, uint32_t now_ms)
+{
+    return (int32_t)span - (int32_t)(now_ms - since);
+}
+
+void cup_event_detect(uint32_t now_ms, cup_detect_t *d)
+{
+    d->saw_drinking = s_episode && s_saw_drinking;
+    d->have_ref = s_have_base;
+    d->ref_pct = s_have_base ? s_base_pct : 0.0f;
+    d->have_level = s_have_level;
+    d->level_pct = s_have_level ? s_level_pct : 0.0f;
+    d->countdown_s = CUP_DETECT_COUNTDOWN_NONE;
+    if (s_paused || s_plug_wait) {
+        d->phase = CUP_DETECT_PAUSED;
+    } else if (!s_still) {
+        d->phase = CUP_DETECT_LIFTED;
+    } else if (!s_have_base || s_episode) {
+        d->phase = CUP_DETECT_SETTLING;
+        d->countdown_s = countdown_s(ms_left(s_still_since, EVT_SETTLE_MS, now_ms));
+    } else if (s_drop_n > 0) {
+        d->phase = CUP_DETECT_DROP_PENDING;
+        d->countdown_s = countdown_s(ms_left(s_drop_since, EVT_STATIC_HOLD_MS, now_ms));
+    } else if (s_rise && s_rise_crossed) {
+        d->phase = CUP_DETECT_RISE_PENDING;
+        int32_t left;
+        if (s_rise_n > 0) {
+            // 要「持續夠久」也要「沒有新高」，取晚的；最多等到 EVT_STATIC_RISE_MAX_WAIT_MS
+            int32_t a = ms_left(s_rise_since, EVT_STATIC_HOLD_MS, now_ms);
+            int32_t b = ms_left(s_rise_high_at, EVT_STATIC_HOLD_MS, now_ms);
+            int32_t c = ms_left(s_rise_first, EVT_STATIC_RISE_MAX_WAIT_MS, now_ms);
+            left = a > b ? a : b;
+            if (c < left) {
+                left = c;
+            }
+        } else {
+            left = ms_left(s_rise_start, EVT_STATIC_RISE_WINDOW_MS, now_ms);   // 掉回門檻以下：到時候作廢
+        }
+        d->countdown_s = countdown_s(left);
+    } else if (s_result_none && (uint32_t)(now_ms - s_result_at) < EVT_RESULT_SHOW_MS) {
+        d->phase = CUP_DETECT_RESULT_NONE;
+    } else {
+        s_result_none = false;
+        d->phase = CUP_DETECT_IDLE;
+    }
+    if (d->phase != CUP_DETECT_RESULT_NONE && d->phase != CUP_DETECT_IDLE) {
+        s_result_none = false;   // 有新的進度：舊的「沒有事件」不再顯示
+    }
+}
+
+uint32_t cup_detect_encode(const cup_detect_t *d)
+{
+    uint32_t ref = d->have_ref ? pct_to_half(d->ref_pct) : 0;
+    uint32_t level = d->have_level ? pct_to_half(d->level_pct) : 0;
+    uint32_t cd = d->countdown_s > CUP_DETECT_COUNTDOWN_NONE ? CUP_DETECT_COUNTDOWN_NONE : d->countdown_s;
+    return ((uint32_t)d->phase & 0x7u)
+         | ((d->saw_drinking ? 1u : 0u) << 3)
+         | (ref << 4)
+         | (level << 12)
+         | (cd << 20);
 }
 
 static uint32_t pct_to_half(float pct)
@@ -1170,7 +1410,7 @@ uint32_t cup_event_encode(const cup_event_t *ev, uint16_t seq, bool time_unknown
 /*  Device Status                                                               */
 /* ========================================================================== */
 size_t cup_status_encode(uint8_t battery, uint8_t major, uint8_t minor, uint8_t patch,
-                         const uint8_t *addr_le, uint8_t flags, uint8_t out[CUP_STATUS_LEN])
+                         const uint8_t *addr_le, uint8_t flags, uint16_t full_ml, uint8_t out[CUP_STATUS_LEN])
 {
     out[0] = battery;
     out[1] = major;
@@ -1183,6 +1423,8 @@ size_t cup_status_encode(uint8_t battery, uint8_t major, uint8_t minor, uint8_t 
         out[4 + i] = addr_le[5 - i];   // 最低位元組在前 → 顯示順序（最高位元組在前）
     }
     out[10] = flags;
+    out[11] = (uint8_t)(full_ml & 0xFF);   // 0.9.10：滿杯 mL（uint16 LE），沒有電子秤對照表 = 0
+    out[12] = (uint8_t)(full_ml >> 8);
     return CUP_STATUS_LEN;
 }
 

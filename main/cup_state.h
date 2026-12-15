@@ -135,6 +135,9 @@ void cup_water_get_points(cup_water_pts_t *p);
 // 用目前的對照表把讀值換成 mL（沒有對照表回傳 false）
 bool cup_water_e0_to_ml(float e0, float *ml);
 
+// 100% 的水量 mL（Device Status bytes 11..12，0.9.10）：有電子秤對照表時是 full_ml，只有兩點校正時 0
+uint16_t cup_water_full_ml(void);
+
 // 用目前的校正值把電極0 讀值換成水位 %（0～100，超出的截掉；< 3% 當成空杯 0%）
 float cup_water_e0_to_pct(float e0);
 
@@ -208,14 +211,23 @@ void cup_water_get_plug_cal(cup_plug_cal_t *c);
 //   App 的 drink_detector.dart 這裡是改成 B，兩邊不再一致）。還沒有基準時，第一次穩定只建立基準。
 //
 // 直立不動（韌體 0.4.0 起，用吸管喝、杯子不會被拿起）：穩定期間每一筆水位和基準比
-//   上升或持平            → 基準跟著走，不產生事件（杯子放著不動時倒水進去）
 //   比基準低、還不到門檻  → 基準不往下跟（小口喝可以累積到門檻；這時拿起杯子，過程用原本的基準結算，不會漏）
 //   比基準低 ≥ 門檻，而且連續 EVT_STATIC_MIN_SAMPLES 筆、持續 EVT_STATIC_HOLD_MS 都是
 //                         → 喝水事件（saw_drinking = false、stationary = true），A = 原基準、B = 這一筆水位，
 //                           基準改成 B。中間只要有一筆回到門檻以內就重新算，單筆雜訊不會觸發
+//   比基準高（0.9.10 改寫）→ 記下起點 P = 目前的基準，確認之前基準一直留在 P、不往上推：
+//                           水位 ≥ P + 門檻持續 EVT_STATIC_HOLD_MS、而且 EVT_STATIC_HOLD_MS 沒有新高（倒完了）
+//                           → 加水事件 A = P、B = 確認當下的水位（不是最高值），基準改成 B；
+//                           一直有新高最多等 60 秒。還沒確認就被拿起／移動／醒來：當場不記，過程從 A = P 結算
+//                           （B ≥ P + 3% → 加水、B ≤ P − 3% → 喝水）。1 分鐘都沒高於門檻 → 漂移，基準接受目前的水位
+//                           規則和原因見 cup_state.c 的 EVT_STATIC_RISE_* 說明
 //   休眠中每 5 秒量到的水位（cup_event_doze_water）套用同一條規則。
 //   兩條路徑共用同一個基準，而且基準只會經由喝水事件往下走：直立不動產生事件後基準已經是 B，
 //   之後拿起來只會從 B 算起，不會重複計算；所有喝水事件的量加起來 = 基準下降的量。
+//
+// 暫停（0.9.10）：校正工具在用時不偵測（cup_event_set_paused），開始、結束都清掉基準，之後第一次放穩只建立基準；
+//   插拔線後讀值跳一截：等插拔後第一次穩定的水位，基準（和起點 P）平移同樣的量，不產生事件；
+//   等待期間傾斜過（可能喝過、倒過水）就清掉基準。
 //
 // 「待確認」由 App 決定，這裡只給原始旗標（saw_drinking、too_long）。
 typedef enum {
@@ -231,7 +243,8 @@ typedef struct {
     bool too_long;        // 過程超過 EVT_MAX_EPISODE_MS
     bool stationary;      // 這筆是「直立不動時水位下降／上升」產生的（只給序列埠顯示用，不會送給 App）
     uint32_t start_ms;    // 過程開始（離開穩定）的時間，和呼叫端傳入的 now_ms 同一個時鐘。
-                          // 直立不動的事件 = 水位開始「連續低於基準 ≥ 門檻」的那一筆的時間
+                          // 直立不動的喝水 = 水位開始「連續低於基準 ≥ 門檻」的那一筆的時間；
+                          // 直立不動的加水 = 水位第一次「高於起點 P + 門檻」的時間
     uint32_t end_ms;      // 重新穩定的時間；直立不動的事件 = 確認（產生事件）的時間
 } cup_event_t;
 
@@ -242,19 +255,58 @@ bool cup_event_update(cup_pose_t pose, bool moving, bool water_fresh, float wate
                       uint32_t now_ms, cup_event_t *out);
 
 // 休眠中量到水位時呼叫（只有進入休眠時是直立靜止才呼叫）：視為穩定，套用「直立不動」的規則
-// （上升只更新基準；下降 ≥ 門檻而且持續夠久 → 喝水事件）。now_ms 要和 cup_event_update 用同一個時鐘。
+// （上升 ≥ 門檻、倒完了 → 加水事件，還沒確認時基準不動；下降 ≥ 門檻而且持續夠久 → 喝水事件）。now_ms 要和 cup_event_update 用同一個時鐘。
 // 產生事件時回傳 true 並填 *out（呼叫端要 drink_log_add）。有進行中的過程時不處理，回傳 false。
 bool cup_event_doze_water(float water_pct, uint32_t now_ms, cup_event_t *out);
 
-// 從休眠喚醒時呼叫：視為離開穩定（有基準時開始一段過程）
+// 從休眠喚醒時呼叫：視為離開穩定（有基準時開始一段過程；還沒確認的上升當場不記，過程從起點 P 結算）
 void cup_event_wake(uint32_t now_ms);
 
 // 目前的基準水位（序列埠顯示用）；還沒有基準時回傳 false
 bool cup_event_baseline(float *pct);
 bool cup_event_in_episode(void);
 
-// 清掉基準與進行中的過程（單元測試用；冷開機時 RTC 記憶體本來就會清掉）
+// 清掉基準、進行中的過程、待確認的上升／下降（冷開機時 RTC 記憶體本來就會清掉）。0.9.10 起校正值改了
+// （tool_cmd.c 套用新的校正值、對照表、插線校正，AFE 指令）也呼叫：換算方式變了，舊的基準不能比，
+// 下一次放穩只建立基準、不產生事件。不動 cup_event_set_paused 的狀態
 void cup_event_reset(void);
+
+// 校正工具在用（main.c：tool_cmd_active()）時 true：不偵測，0x09 顯示 paused。
+// 改變時（開始、結束）都清掉基準和過程（校正時倒水、倒掉、拿來拿去都不算）
+void cup_event_set_paused(bool paused);
+// 暫停中（校正工具在用，或插拔線後還在等讀值穩定）
+bool cup_event_paused(void);
+
+// ---- BLE 0x09 DETECT（0.9.10）：偵測進度，只給 App 顯示（App 不回 ACK、不記錄）----
+// value bits 2..0 = 階段、bit 3 = saw_drinking（這段過程）、bits 11..4 = 參考水位（0.5%，0～200；沒有基準 = 0）、
+//   bits 19..12 = 目前水位（0.5%：最新的穩定水位，拿起中是最後一次的）、bits 25..20 = 再幾秒有結果（0～62，63 = 沒有／不知道）、
+//   bits 31..26 = 0
+typedef enum {
+    CUP_DETECT_IDLE         = 0,   // 放穩了，沒有待確認的事
+    CUP_DETECT_LIFTED       = 1,   // 過程中：拿起、傾斜、移動中
+    CUP_DETECT_SETTLING     = 2,   // 放回直立了，等 EVT_SETTLE_MS 放穩結算
+    CUP_DETECT_RISE_PENDING = 3,   // 直立不動的上升（加水）確認中
+    CUP_DETECT_DROP_PENDING = 4,   // 直立不動的下降（喝水）確認中
+    CUP_DETECT_PAUSED       = 5,   // 不偵測：校正工具在用、插拔線後等讀值穩定
+    CUP_DETECT_RESULT_NONE  = 6,   // 剛結算／確認結束，沒有事件（顯示 EVT_RESULT_SHOW_MS 就回到 idle）
+} cup_detect_phase_t;
+
+#define CUP_DETECT_COUNTDOWN_MAX    62
+#define CUP_DETECT_COUNTDOWN_NONE   63
+
+typedef struct {
+    cup_detect_phase_t phase;
+    bool saw_drinking;
+    bool have_ref;
+    float ref_pct;        // 拿起中／放穩中 = 過程的基準 A；加水確認中 = 起點 P；其他 = 基準
+    bool have_level;
+    float level_pct;
+    uint8_t countdown_s;  // 0～62；CUP_DETECT_COUNTDOWN_NONE = 沒有／不知道
+} cup_detect_t;
+
+// 目前的偵測進度（now_ms 和 cup_event_update 同一個時鐘）。產生事件後回到 idle（結果是 0x07）
+void cup_event_detect(uint32_t now_ms, cup_detect_t *d);
+uint32_t cup_detect_encode(const cup_detect_t *d);
 
 // 0x07 DRINK_EVENT 的 value（uint32）：
 //   bits 7..0 = A（0.5%，0～200）、bits 15..8 = B（0.5%）、bits 17..16 = 種類、bit 18 = saw_drinking、
@@ -266,21 +318,23 @@ uint32_t cup_event_encode(const cup_event_t *ev, uint16_t seq, bool time_unknown
 /* ========================================================================== */
 /*  Device Status（BLE 3c8b0005）                                               */
 /* ========================================================================== */
-// 11 bytes：[電量 %（0xFF = 未知）, 韌體 major, minor, patch, BLE 位址 6 bytes, 旗標]。
-//   韌體 0.4.0～0.8.x 是 10 bytes（沒有旗標）；舊 App 只讀前 10 bytes，多一個 byte 不影響。
+// 13 bytes（0.9.10 起）：[電量 %（0xFF = 未知）, 韌體 major, minor, patch, BLE 位址 6 bytes, 旗標, 滿杯 mL（uint16 LE）]。
+//   韌體 0.4.0～0.8.x 是 10 bytes（沒有旗標）、0.9.0～0.9.9 是 11 bytes（沒有滿杯 mL）；
+//   舊 App 只讀前 10／11 bytes，後面多的 byte 不影響。
 // 位址是「顯示順序」（最高位元組在前）：58:E6:C5:12:E0:CE → 58 E6 C5 12 E0 CE。
 //   addr_le：NimBLE ble_hs_id_copy_addr 給的位址（最低位元組在前），這裡會反過來；
-//            NULL = 位址還沒準備好（BLE 還沒 sync）→ 只填前 4 bytes（旗標也不送）。
+//            NULL = 位址還沒準備好（BLE 還沒 sync）→ 只填前 4 bytes（旗標、滿杯 mL 也不送）。
 //   flags：byte 10，CUP_STATUS_FLAG_*（cup_charge_flags 算出來的），沒用到的 bit 填 0。
+//   full_ml：bytes 11..12，電子秤對照表的 100% 水量 mL（cup_water_full_ml）；只有兩點校正時 0
 // 回傳寫進 out 的長度：有位址 CUP_STATUS_LEN，沒有位址 CUP_STATUS_LEN_NO_ADDR
 // （App 看到長度 < 10 會改用手機平台給的 remoteId，不會拿到一個全 0 的假位址；
-//   長度 < 11 = 沒有旗標，當成充電狀態未知）。
-#define CUP_STATUS_LEN          11
+//   長度 < 11 = 沒有旗標，當成充電狀態未知；長度 < 13 = 不知道滿杯 mL）。
+#define CUP_STATUS_LEN          13
 #define CUP_STATUS_LEN_NO_ADDR  4
 #define CUP_STATUS_FLAG_CHARGING        0x01   // bit 0：1 = 充電中
 #define CUP_STATUS_FLAG_CHARGING_KNOWN  0x02   // bit 1：1 = bit 0 可信；0 = 未知（App 不顯示充電圖示）
 size_t cup_status_encode(uint8_t battery, uint8_t major, uint8_t minor, uint8_t patch,
-                         const uint8_t *addr_le, uint8_t flags, uint8_t out[CUP_STATUS_LEN]);
+                         const uint8_t *addr_le, uint8_t flags, uint16_t full_ml, uint8_t out[CUP_STATUS_LEN]);
 
 // 電池電壓（mV）→ 電量 %；電壓太低（沒接電池）回傳 0xFF 代表未知
 uint8_t cup_battery_percent(int bat_mv);
