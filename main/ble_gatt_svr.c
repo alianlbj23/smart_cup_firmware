@@ -48,6 +48,7 @@ static const ble_uuid128_t k_tool_chr_uuid = CUP_UUID(0x21);
 #define MSG_ATTITUDE  0x05
 #define MSG_STATE     0x06
 #define MSG_DRINK_EVT 0x07
+#define MSG_WATER_LIVE 0x08   // 0.9.9：即時水位（只給 App 顯示，App 不回 ACK）
 #define DATA_LEN      9
 #define FILL25_MAX    ((1u << 25) - 1)
 
@@ -659,14 +660,25 @@ static int16_t to_deci(float deg, float limit)
     return (int16_t)lroundf(deg * 10.0f);
 }
 
-void ble_cup_send_water(float pct)
+// 水位 % → WATER（0x02）、WATER_LIVE（0x08）共用的 value：bits 24..0 = 25-bit 分數，bits 28..25 = 刻度 0～10
+static uint32_t water_value(float pct)
 {
     if (pct < 0.0f) pct = 0.0f;
     if (pct > 100.0f) pct = 100.0f;
     uint32_t fill25 = (uint32_t)lroundf(pct / 100.0f * (float)FILL25_MAX);
     if (fill25 > FILL25_MAX) fill25 = FILL25_MAX;
     uint32_t level = (uint32_t)lroundf(pct / 10.0f);
-    notify_data(MSG_WATER, fill25 | (level << 25));
+    return fill25 | (level << 25);
+}
+
+void ble_cup_send_water(float pct)
+{
+    notify_data(MSG_WATER, water_value(pct));
+}
+
+void ble_cup_send_water_live(float pct)
+{
+    notify_data(MSG_WATER_LIVE, water_value(pct));
 }
 
 void ble_cup_send_raw(uint16_t count)

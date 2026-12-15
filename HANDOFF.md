@@ -2,7 +2,7 @@
 
 > 給接手的 Claude 對話：開始動手前先完整讀這份文件。這裡記錄了目前狀態，以及已經踩過、不用再查一次的坑。
 
-## 1. 目前進度（2026-11-25；最新一段 2026-12-11）
+## 1. 目前進度（2026-11-25；最新一段 2026-12-15）
 
 - **已完成、實機測過（2026-12-09～11，0.9.1～0.9.8，分支 `fw-0.9.3`）**。細節見 README 第 5、7、8 節和 `BLE_PROTOCOL.md`（給 App 的協定），以下只寫坑：
   1. **充電判斷**：XIAO 的 VBUS／充電 IC 狀態都沒接到 ESP32（查過 KiCad netlist）。用電壓推測很難做（插充電頭 10 分鐘還判不出來），最後是**硬體加 VBUS→10k→D3→20k→GND**，韌體看過一次 D3 高電位才信它（NVS `chg`／`vbus`），沒焊的杯子照舊推測。兩顆 10k 不夠（2.5 V 卡在 VIH 邊緣）。
@@ -19,6 +19,7 @@
   12. **插著線讀值會偏（0.9.8）**：USB／充電頭把電路的地接到外面，同樣的水讀值變小一截。**校正一律藍牙＋拔線**（工具擋 USB 連線、`chg=2`、`@MEAS plug=1`）。插著線時韌體扣偏移：插拔前後的穩定讀值差，插電腦／充電頭分開學（NVS `plugoff`）。第一版「杯子動到就不學」學不到（插線一定碰到杯子），改成只有傾斜才不學。但自動學的偏移每次差很多（−9～−21：跟水量有關，插線時手扶著杯子也會帶偏），**最後改成簡易模式裡量四個數字（空杯／滿杯 × 沒插線／插著線）寫 `PLUGCAL`**，兩點直線換算；自動學只當沒校正時的備用。
   13. **I2C 整條掛掉（2026-12-11）**：MPR121 和 IMU 一起不見、`MEASURE` 回讀不到。0.9.8 開機自檢會量 SDA／SCL 電位（開上拉、開下拉）並送 16 個時脈解卡住：當時是 **SDA 被拉低、送時脈也放不開**，只拔插 USB 就好了（沒完全斷電）→ 比較像 MPR121 自己卡死。使用者不想改硬體（MPR121 VCC 改接 GPIO 才能讓韌體自動斷電重開）。
   14. **開機 6～12 秒的 PANIC 還沒抓到**（`BOOTLOG` #23、#55，都插著 USB，#55 當時 I2C 卡住）。正式版連續重開 15 次、模擬 SDA 卡住的測試版 9 次都沒重現。要從 USB 錄到 Guru Meditation，再用當機那一版的 ELF addr2line。
+- **已寫完、host 測試＋編譯過，還沒實機測（2026-12-15，0.9.9，分支 `feature/water-live`）**：**即時水位 0x08 WATER_LIVE**。使用者嫌 App 的水位反應慢（0.9.6 起 `0x02` 要 IMU 靜止＋1 秒內差距 ≤ 3 才更新，倒水時不動）。`0x02`、事件偵測完全不動，另外加一個只給畫面用的 `0x08`：value 和 `0x02` 同格式（`ble_gatt_svr.c` 的 `water_value` 共用），live_loop 每 200 ms（`ATTITUDE_EVERY`）在「這一輪電極有讀到＋直立（移動中也算；沒 IMU 當直立）」時送。計算在 `cup_state.c` 的 `cup_water_live_*`：最近 3 筆直立讀值平均 → `cup_water_correct` → `cup_water_e0_to_pct`（和穩定的水位同一條）；不是直立、插拔後 `s_settle_n > 0` 就清暫存不送；休眠醒來 `cup_water_live_reset`。使用者另外要求**靜置不抖**：和上次輸出差 ≥ `WATER_LIVE_DEADBAND`（3）才換；`water_take` 真的穩定（不是 10 秒放棄等待的 force）時把輸出對齊成 `s_water_e0`；剛回到直立的第一個平均直接採用。`live_add` 要在同一筆的 `cup_water_add_sample` 之前呼叫（插拔後丟掉的 10 筆才一樣）。App 不回 ACK、不寫 log（和 0x05 一樣）；App 正在同步改 `lib/services/cup_protocol.dart` 解 0x08。序列埠最後多一欄「即時%」（放最後是因為 `tools/read_levels.py` 的 regex 讀前 6 欄）。`tools/ble_check.py` 解 0x08、不 ACK、0x02／0x08 數值變了才印
 
 - **已完成**：硬體接線測試程式 `main/main.c`，已燒錄實測。I2C、MPR121、IMU、IMU INT 全部通過；電池項目失敗是因為沒接電池（見第 5 節）
 - **已完成**：銅膠帶電極接上，即時顯示新增「水位%」欄（電極0 兩點直線校正）
@@ -88,7 +89,7 @@
 
 ### BLE 實作備忘
 
-- 協定細節、頻率、姿態門檻都寫在 README 第 5 節。**改協定時 App（smart_cup_app）的 `lib/services/cup_protocol.dart` 要同步改**（0x07 的 bit 配置、ACK 格式、版本號判斷、Device Status 的長度都在那裡），喝水偵測規則改了的話 `lib/state/drink_detector.dart` 也要對照（0.4.0 的「直立不動」規則只有韌體有）
+- 協定細節、頻率、姿態門檻都寫在 README 第 5 節。**改協定時 App（smart_cup_app）的 `lib/services/cup_protocol.dart` 要同步改**（0x07 的 bit 配置、ACK 格式、版本號判斷、Device Status 的長度、0.9.9 的 0x08 WATER_LIVE 都在那裡；`BLE_PROTOCOL.md` 也要一起改），喝水偵測規則改了的話 `lib/state/drink_detector.dart` 也要對照（0.4.0 的「直立不動」規則只有韌體有）
 - `ble_hs_id_copy_addr` 給的位址是**最低位元組在前**；Device Status、序列埠、廣播名稱用的都是反過來的顯示順序
 - NVS 在 `app_main` 一開始初始化一次（`nvs_flash_init`），`ble_cup_init` 不再初始化。喝水事件存在 namespace `drinklog`：每筆一個 `u64`（一個 NVS entry，256 筆約 2 頁，預設分割表 nvs 24 KB 放得下）。key = `e` + slot（seq % 256），另外有 `boot_id`、`next_seq`、`tail`
 - 事件偵測和補傳用的時鐘是 `esp_rtc_get_time_us()`（RTC 計時器，深度睡眠也繼續走），不是 `esp_timer`。C6 沒有 32 kHz 晶振，RTC 慢時脈是內部 RC（有校正），長時間會有約 1% 的誤差，只影響「對時前事件換算的時間」和 too_long 的判斷

@@ -1117,6 +1117,152 @@ static void t_water_update(void)
     CHECK(cup_water_set_calibration(de, df));       // 還原
 }
 
+static void t_water_live(void)
+{
+    printf("即時水位（0.9.9，0x08）：直立就跟著讀值走（最近 3 筆平均），換算和穩定的水位一樣；不影響穩定的水位\n");
+    uint16_t de, df;
+    cup_water_default_calibration(&de, &df);
+    CHECK(cup_water_set_calibration(705, 541));
+    cup_water_set_plug(false, false);                   // 插電狀態先確定（第一次只記狀態）
+    float live, pct;
+
+    printf("    放下：收滿 3 筆才有值，之後就是最近 3 筆的平均\n");
+    cup_water_live_add_sample(0, false);
+    cup_water_add_sample(0, false);
+    CHECK(!cup_water_live_get(&live));
+    for (int i = 0; i < 2; i++) {
+        cup_water_live_add_sample(623, true);
+        cup_water_add_sample(623, true);
+        CHECK(!cup_water_live_get(&live));
+    }
+    cup_water_live_add_sample(623, true);
+    cup_water_add_sample(623, true);
+    CHECK(cup_water_live_get(&live) && near(live, 50.0f));
+    CHECK(cup_water_holding());                         // 穩定的水位還要收滿 10 筆
+
+    printf("    倒水（讀值一直往下）：即時水位每筆都跟著變，穩定的水位保持舊值\n");
+    for (int i = 0; i < 10; i++) {
+        cup_water_live_add_sample(623, true);
+        cup_water_add_sample(623, true);
+    }
+    CHECK(!cup_water_holding() && cup_water_get(&pct) && near(pct, 50.0f));
+    float prev = 50.0f;
+    int rising = 0;
+    for (int i = 1; i <= 20; i++) {
+        uint16_t e0 = (uint16_t)(623 - i * 3);
+        cup_water_live_add_sample(e0, true);
+        cup_water_add_sample(e0, true);
+        CHECK(cup_water_live_get(&live));
+        if (live > prev + 0.5f) rising++;
+        prev = live;
+    }
+    CHECK(rising >= 18);                                // 開頭一兩筆在遲滯門檻內（穩定的水位也還在對齊），之後每筆差 3 都換
+    CHECK(near(live, cup_water_e0_to_pct((563.0f + 566.0f + 569.0f) / 3.0f)));   // 最後 3 筆的平均
+    CHECK(cup_water_holding() && cup_water_get(&pct) && fabsf(pct - 50.0f) < 2.0f);
+
+    printf("    倒完放穩：穩定的水位更新後和即時水位一樣\n");
+    for (int i = 0; i < 10; i++) {
+        cup_water_live_add_sample(563, true);
+        cup_water_add_sample(563, true);
+    }
+    CHECK(!cup_water_holding() && cup_water_get(&pct) && cup_water_live_get(&live) && near(pct, live));
+
+    printf("    遲滯：放著時雜訊（差 < 3）不換；穩定的水位更新就對齊過去；差 ≥ 3 馬上換\n");
+    static const uint16_t jitter[] = { 562, 564, 565, 563, 562, 565, 564, 562, 563, 565, 564, 562 };
+    for (size_t i = 0; i < sizeof(jitter) / sizeof(jitter[0]); i++) {
+        cup_water_live_add_sample(jitter[i], true);
+        CHECK(cup_water_live_get(&live) && near(live, cup_water_e0_to_pct(563.0f)));   // 一直是同一個數字
+    }
+    for (int i = 0; i < 10; i++) {                      // 穩定的水位更新成 564（平均）→ 即時水位對齊
+        cup_water_live_add_sample(564, true);
+        cup_water_add_sample(564, true);
+    }
+    CHECK(cup_water_get(&pct) && near(pct, cup_water_e0_to_pct(564.0f)));
+    CHECK(cup_water_live_get(&live) && near(live, pct));
+    cup_water_live_add_sample(566, true);               // 平均 564.7：還在門檻內
+    CHECK(cup_water_live_get(&live) && near(live, pct));
+    cup_water_live_add_sample(570, true);               // 平均 566.7：差 2.7，還在門檻內
+    CHECK(cup_water_live_get(&live) && near(live, pct));
+    cup_water_live_add_sample(570, true);               // 平均 568.7：差 ≥ 3 → 換
+    CHECK(cup_water_live_get(&live) && near(live, cup_water_e0_to_pct((566.0f + 570.0f + 570.0f) / 3.0f)));
+
+    printf("    一直不穩定、穩定的水位放棄等待照常更新：不對齊（那是倒水中的 1 秒平均）\n");
+    cup_water_live_add_sample(0, false);
+    cup_water_add_sample(0, false);
+    for (int i = 0; i < 9 + 100 + 1; i++) {
+        uint16_t e0 = (uint16_t)(i % 2 ? 610 : 600);
+        cup_water_live_add_sample(e0, true);
+        cup_water_add_sample(e0, true);
+    }
+    CHECK(!cup_water_holding() && cup_water_get(&pct) && fabsf(pct - cup_water_e0_to_pct(605.0f)) < 0.5f);
+    CHECK(cup_water_live_get(&live));
+    cup_water_live_add_sample(0, false);
+    cup_water_add_sample(0, false);
+    for (int i = 0; i < 10; i++) {
+        cup_water_live_add_sample(563, true);
+        cup_water_add_sample(563, true);
+    }
+
+    printf("    空杯附近也一樣套 < 3%% 當 0、超過滿杯截在 100\n");
+    for (int i = 0; i < 3; i++) cup_water_live_add_sample(702, true);
+    CHECK(cup_water_live_get(&live) && near(live, 0.0f));
+    for (int i = 0; i < 3; i++) cup_water_live_add_sample(500, true);
+    CHECK(cup_water_live_get(&live) && near(live, 100.0f));
+
+    printf("    離開直立 → 清掉；回到直立要重新收 3 筆，不混到傾斜時的讀值；第一個平均直接採用（不看遲滯）\n");
+    for (int i = 0; i < 3; i++) cup_water_live_add_sample(623, true);
+    CHECK(cup_water_live_get(&live) && near(live, 50.0f));
+    cup_water_live_add_sample(400, false);
+    CHECK(!cup_water_live_get(&live));
+    cup_water_live_add_sample(624, true);
+    cup_water_live_add_sample(624, true);
+    CHECK(!cup_water_live_get(&live));
+    cup_water_live_add_sample(624, true);               // 只差 1：一般時候在門檻內，剛放下時照樣採用
+    CHECK(cup_water_live_get(&live) && near(live, cup_water_e0_to_pct(624.0f)));
+    cup_water_live_add_sample(623, true);
+    CHECK(cup_water_live_get(&live) && near(live, cup_water_e0_to_pct(624.0f)));   // 之後恢復遲滯
+    cup_water_live_reset();                             // 休眠醒來
+    CHECK(!cup_water_live_get(&live));
+
+    printf("    插拔線：穩定的水位丟掉的那 10 筆，即時水位也不收；插著線時一樣扣插線偏移\n");
+    for (int i = 0; i < 12; i++) {                      // 插拔前至少兩次穩定（學偏移用的是倒數第二次）
+        cup_water_live_add_sample(623, true);
+        cup_water_add_sample(623, true);
+    }
+    cup_plug_offsets_t off = { .off = { 0.0f, -10.0f }, .have = 1u << CUP_PLUG_CHARGER };
+    cup_water_set_plug_offsets(&off);
+    cup_water_set_plug(true, false);
+    CHECK(!cup_water_live_get(&live));
+    for (int i = 0; i < 10; i++) {
+        cup_water_live_add_sample(613, true);
+        cup_water_add_sample(613, true);
+        CHECK(!cup_water_live_get(&live));
+    }
+    for (int i = 0; i < 2; i++) {
+        cup_water_live_add_sample(613, true);
+        cup_water_add_sample(613, true);
+        CHECK(!cup_water_live_get(&live));                  // 插拔後才收 1、2 筆
+    }
+    cup_water_live_add_sample(613, true);
+    cup_water_add_sample(613, true);
+    CHECK(cup_water_live_get(&live) && near(live, cup_water_e0_to_pct(623.0f)));   // 613 − (−10)
+    for (int i = 0; i < 10; i++) {
+        cup_water_live_add_sample(613, true);
+        cup_water_add_sample(613, true);
+    }
+    CHECK(near(cup_water_plug_offset(), -10.0f));          // 插拔前後差 −10，學到的和 flash 的一樣
+    CHECK(cup_water_get(&pct) && cup_water_live_get(&live) && near(pct, live) && near(live, cup_water_e0_to_pct(623.0f)));
+
+    // 後面的測試不受影響
+    cup_water_set_plug(false, false);
+    cup_plug_offsets_t zero = { 0 };
+    cup_water_set_plug_offsets(&zero);
+    (void)cup_water_plug_learned();
+    cup_water_live_reset();
+    cup_water_add_sample(0, false);
+    CHECK(cup_water_set_calibration(de, df));
+}
+
 static void t_water_points(void)
 {
     printf("電子秤對照表（0.9.7）：分段直線換成 mL、%% = mL ÷ 100%% 的 mL\n");
@@ -1376,6 +1522,7 @@ int main(void)
     t_status();
     t_calibration();
     t_water_update();
+    t_water_live();
     t_water_points();
     t_plug_offset();
     if (s_fail) {

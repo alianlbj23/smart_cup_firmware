@@ -185,9 +185,9 @@ GitHub 上建置失敗時（例如編譯警告，v6 會當成錯誤），Actions
 4. 進入即時量測，每 0.5 秒印一行：
 
 ```
-BLE 名稱：SmartCup-E0CE　｜　水位只在直立靜止時更新，「水位%」後面的 * 代表沿用上一次的值
- 時間(s) 電極0 電極1  水位%   觸碰 IRQ數 |  俯仰°  翻滾°  傾斜°   姿態 移動 |  電池V    BLE  休眠
-     6.5   338   522     62     無     0 |   +0.0   -0.0    0.0   直立   否 |   3.98 傳送中   24s
+BLE 名稱：SmartCup-E0CE　｜　水位只在直立靜止時更新，「水位%」後面的 * 代表沿用上一次的值；「即時%」= 送給 App 的即時水位（直立就更新，只給畫面用）
+ 時間(s) 電極0 電極1  水位%   觸碰 IRQ數 |  俯仰°  翻滾°  傾斜°   姿態 移動 |  電池V    BLE  休眠 | 即時%
+     6.5   338   522     62     無     0 |   +0.0   -0.0    0.0   直立   否 |   3.98 傳送中   24s |    62
 ```
 
 | 欄位 | 意思 |
@@ -195,6 +195,7 @@ BLE 名稱：SmartCup-E0CE　｜　水位只在直立靜止時更新，「水位
 | 電極0 | 主條的讀值（0～1023）。**水越多，數字越小** |
 | 電極1 | RL 的讀值。只有水位很低時變化大，目前只顯示、不參與計算 |
 | 水位% | 由電極0 換算（見下一節）。傾斜或移動時沿用上一次的值，後面加 `*` |
+| 即時% | 0.9.9 起：送給 App 的即時水位（BLE `0x08`，見[第 5 節](#送給-app-的資料)）。直立就更新（移動中也算），不是直立、還沒收滿 3 筆時 `--`。放在最後一欄，`tools/read_levels.py` 照樣讀得到前面的欄位 |
 | 觸碰 | MPR121 內建的觸碰判斷。**不能拿來判斷水位**：開機時當下的值會被當成基準線 |
 | 俯仰°／翻滾° | 前後／左右傾斜角，已扣掉開機零點 |
 | 傾斜° | 相對直立的總傾斜角 0～180° |
@@ -504,7 +505,7 @@ idf.py -p /dev/ttyACM0 flash monitor
 | Byte | 內容 |
 |---|---|
 | 0 | 電量 %，`0xFF` = 未知（沒接電池） |
-| 1..3 | 韌體版本 major、minor、patch（目前 **0.9.8**） |
+| 1..3 | 韌體版本 major、minor、patch（目前 **0.9.9**） |
 | 4..9 | 杯子的 BLE 位址 6 bytes，**顯示順序**（最高位元組在前）。例：位址 `58:E6:C5:12:E0:CE` → `58 E6 C5 12 E0 CE`（韌體 0.4.0 新增） |
 | 10 | 旗標（韌體 0.9.0 新增）：bit 0 `charging`（1 = 充電中）、bit 1 `charging_known`（1 = bit 0 可信；0 = 未知，App 不顯示充電圖示）、其他 bit 保留為 0。也就是 `0x03` 充電中、`0x02` 沒在充電、`0x00` 未知 |
 
@@ -550,9 +551,12 @@ XIAO ESP32-C6 的充電晶片（SGM40567，固定約 120 mA）的狀態腳只接
 | `0x05` | ATTITUDE | 5 次/秒（休眠中不送） | bits 15..0 = pitch（int16，0.1°），bits 31..16 = roll（int16，0.1°）。即時資料，App 不回 ACK |
 | `0x06` | STATE | 狀態改變時、App 訂閱後 1.5 秒；休眠中每 10 秒 | bits 7..0 = 狀態（0 活動中、1 休眠中），bits 31..8 = 進入目前狀態幾秒 |
 | `0x07` | DRINK_EVENT | 每筆事件；連線中即時送，斷線時存 flash、重新訂閱後補傳（休眠中也會） | 見下方「喝水／加水事件」。時間戳 = 事件開始時間，不是送出時間 |
+| `0x08` | WATER_LIVE（0.9.9 起） | 直立時 5 次/秒（每 200 ms，和 ATTITUDE 同一拍；休眠中不送） | bits 24..0 = 水量 25-bit 分數，bits 28..25 = 刻度 0～10（**和 `0x02` 完全同格式、同一個換算**）。**只給 App 的水位畫面顯示**：不記錄、不算喝水（事件只看 `0x07`），App 不回 ACK、不寫 log。`0x02` 要等靜止、讀值穩定才變（倒水、水面在晃時一直送舊值）；`0x08` 只要直立就跟著讀值走：最近 3 筆電極0 平均（300 ms）。**靜置時數值不抖**：變化 ≥ 約 1.8%（讀值 3）才更新，`0x02` 每次穩定更新時 `0x08` 對齊成同一個值；剛放回直立的第一個值直接採用（放下後馬上反映喝掉的量）。**不送**：傾斜／飲用中／倒下／姿態未知、剛放回直立還沒收滿 3 筆（約 0.3 秒）、這一輪電極沒讀到、插拔線後讀值還在跳（杯子放穩約 1 秒）、休眠中。沒有 IMU 時當成一直直立 |
 | `0x03` | RAW | 目前不送 | 電極0 讀值，除錯用 |
 
 開機後還沒量到有效水位之前（直立靜止約 1.5 秒），不會送 WATER。
+
+**為什麼有兩種水位（0.9.9）**：0.9.5／0.9.6 起 `0x02` 要杯子直立、IMU 靜止、電極0 最近 1 秒差距 ≤ 3 才更新（擋掉手扶著、水面在晃的假水位，喝水／加水事件和紀錄都靠它），代價是 App 的水位要放下後 1.5～2.5 秒才動、倒水時一直不動。`0x08` 只給畫面用，倒水、放下時 0.2～0.5 秒內就反應；`0x02` 和事件偵測完全沒變。程式在 [main/cup_state.c](main/cup_state.c) 的 `cup_water_live_*`（`WATER_LIVE_N`、`WATER_LIVE_DEADBAND`），有單元測試。改了協定 App 的 `lib/services/cup_protocol.dart` 也要跟著改（App 要能解 `0x08`；舊 App 收到不認識的 type 會忽略）。
 
 ### 喝水／加水事件（0x07）
 
@@ -676,7 +680,7 @@ sh test/host/run.sh
 
 ### 用電腦測試 BLE（不用 App）
 
-[tools/ble_check.py](tools/ble_check.py) 會模擬 App 的流程：掃描 `SmartCup-`、對時、讀 Device Status（電量、版本、位址）、訂閱資料、回 ACK（DRINK_EVENT 回 3-byte ACK），最後統計收到的封包。Device Status 長度 ≥ 10 時會印出杯子回報的 BLE 位址，並和掃描到的位址比對（macOS 掃描到的是 UUID，不比對）。每一筆 DRINK_EVENT 都會印出種類、A → B、旗標、seq、時間。電腦要有藍牙，先裝 [bleak](https://pypi.org/project/bleak/)：
+[tools/ble_check.py](tools/ble_check.py) 會模擬 App 的流程：掃描 `SmartCup-`、對時、讀 Device Status（電量、版本、位址）、訂閱資料、回 ACK（DRINK_EVENT 回 3-byte ACK；ATTITUDE、WATER_LIVE 不回），最後統計收到的封包。WATER（`0x02`）和 WATER_LIVE（`0x08`）數值變了才印一行，方便對照倒水時兩個什麼時候變。Device Status 長度 ≥ 10 時會印出杯子回報的 BLE 位址，並和掃描到的位址比對（macOS 掃描到的是 UUID，不比對）。每一筆 DRINK_EVENT 都會印出種類、A → B、旗標、seq、時間。電腦要有藍牙，先裝 [bleak](https://pypi.org/project/bleak/)：
 
 ```bash
 python3 -m venv ~/blevenv && ~/blevenv/bin/pip install bleak
@@ -713,6 +717,7 @@ Device Status: [255, 0, 4, 0, 88, 230, 197, 18, 224, 206]（電量 未知，韌�
 | CPU | 每 100 ms 讀感測器 | 大部分時間自動淺眠（esp_pm），每 250 ms 醒來看一下 D1 |
 | IMU | 一般模式 | 低功耗 wake-on-motion，晃動超過 48 mg 就把 D1 拉高 |
 | 水位 | 每秒送 | 每 5 秒量一次，變化 ≥ 1% 立刻送，否則每 30 秒送一次（加水時杯子不一定會動） |
+| 即時水位（0x08，0.9.9 起） | 直立時每 200 ms | 不送（醒來後重新收 3 筆才送） |
 | 姿態 | POSE 每秒、ATTITUDE 每秒 5 次 | 不送 |
 | STATE（0x06） | 狀態改變、App 訂閱後送 | 每 10 秒送一次，讓 App 知道還在休眠 |
 | 喝水事件（0x07） | 偵測到就存 flash 並立刻送；訂閱後補傳未確認的 | 直立不動時水位下降 ≥ 3% 而且連續 3 筆（約 10 秒）→ 產生喝水事件（用吸管喝），存 flash、有連線就送；水位上升只更新基準。**照樣補傳未確認的事件、處理 ACK**（ACK 逾時放寬到 6 秒） |
@@ -827,7 +832,7 @@ tools/cup_updater.py 校正工具的自動更新（查 Release、下載、比對
 tools/secret_guard.py  擋敏感資料：敏感檔名＋gitleaks（git hook 和 CI 共用）；tools/setup_hooks.sh 安裝 hook（選單）
 .githooks/           pre-commit、pre-push hook（呼叫 secret_guard.py）
 tools/ble_ota.py     用藍牙更新韌體（命令列；校正工具的「燒錄方式：藍牙」也用它），要 bleak
-tools/ble_check.py   用電腦模擬 App 測試 BLE（含 0x07 的 ACK；--no-ack 測重送）
+tools/ble_check.py   用電腦模擬 App 測試 BLE（含 0x07 的 ACK；--no-ack 測重送；0x02／0x08 水位變了才印）
 tools/bat_log.py     用藍牙一直讀電池紀錄（BATLOG）存 CSV，調充電判斷用
 BLE_PROTOCOL.md      給 App 開發的完整 BLE 協定
 test/host/           cup_state.c 事件偵測、Device Status、充電推測、喝水進度、…0006、姿態零點學習的單元測試，在電腦上跑（sh test/host/run.sh）；replay_charge.c 把實機電池紀錄重新餵給充電判斷

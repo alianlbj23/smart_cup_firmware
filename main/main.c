@@ -82,7 +82,7 @@
 
 // 即時量測的節奏：每 100 ms 讀一次感測器，其他動作是它的倍數
 #define SENSE_PERIOD_MS         100
-#define ATTITUDE_EVERY          2       // 每 200 ms 送一次 ATTITUDE（5 次/秒）
+#define ATTITUDE_EVERY          2       // 每 200 ms 送一次 ATTITUDE、WATER_LIVE（5 次/秒；WATER_LIVE 只在直立時送）
 #define PRINT_EVERY             5       // 每 500 ms 序列埠印一行
 #define WATER_EVERY             10      // 每 1 秒送一次 WATER、POSE（姿態改變時會立刻送 POSE）
 #define LED_DEMO                0       // 1 = 開機時跑一次 RGB LED 燈號測試（測試期間不套用下面的亮燈規則）；0 = 關掉
@@ -1884,6 +1884,7 @@ static void doze_loop(uint32_t idle_ms, const cup_motion_t *last)
 #define W_BAT    7
 #define W_BLE    7
 #define W_SLEEP  6
+#define W_LIVE   6
 
 static void print_live_header(void)
 {
@@ -1894,7 +1895,7 @@ static void print_live_header(void)
     if (cup_event_baseline(&base)) {
         snprintf(f_base, sizeof(f_base), "%.1f%%", base);
     }
-    printf("BLE 名稱：%s　｜　水位只在直立靜止時更新，「水位%%」後面的 * 代表沿用上一次的值\n",
+    printf("BLE 名稱：%s　｜　水位只在直立靜止時更新，「水位%%」後面的 * 代表沿用上一次的值；「即時%%」= 送給 App 的即時水位（直立就更新，只給畫面用）\n",
            ble_cup_name()[0] ? ble_cup_name() : "（BLE 未啟動）");
     printf("喝水偵測：基準水位 %s%s　｜　未確認的事件 %" PRIu32 " 筆（App 回 ACK 後才從 flash 刪除）\n",
            f_base, cup_event_in_episode() ? "（杯子拿起中）" : "", drink_log_pending());
@@ -1914,8 +1915,10 @@ static void print_live_header(void)
     print_col("電池V", W_BAT, true);
     print_col("BLE", W_BLE, true);
     print_col("休眠", W_SLEEP, true);
+    printf(" |");
+    print_col("即時%", W_LIVE, true);
     printf("\n");
-    for (int i = 0; i < W_TIME + 2 * W_E + W_LEVEL + W_TOUCH + W_IRQ + 2 + 3 * W_ANG + W_POSE + W_MOVE + 2 + W_BAT + W_BLE + W_SLEEP; i++) {
+    for (int i = 0; i < W_TIME + 2 * W_E + W_LEVEL + W_TOUCH + W_IRQ + 2 + 3 * W_ANG + W_POSE + W_MOVE + 2 + W_BAT + W_BLE + W_SLEEP + 2 + W_LIVE; i++) {
         putchar('-');
     }
     putchar('\n');
@@ -1977,6 +1980,8 @@ static void live_loop(void)
         if (s_mpr_ready) {
             have_e = mpr121_read_filtered(&e0, &e1);
             if (have_e) {
+                // 即時水位（0.9.9）：直立就收（移動中也收）。要在 cup_water_add_sample 之前，插拔後丟掉的讀值兩邊才一樣
+                cup_water_live_add_sample(e0, !have_motion || motion.pose == CUP_POSE_UPRIGHT);
                 // 沒有 IMU 時無法判斷姿態，就當作一直是直立靜止
                 cup_water_add_sample(e0, have_motion ? motion.water_ok : true);
             }
@@ -2021,6 +2026,14 @@ static void live_loop(void)
                 ble_cup_send_water(pct);
             }
         }
+        // 即時水位（0.9.9，只給 App 顯示）：這一輪電極有讀到、而且直立（移動中也送；沒有 IMU 當成直立）。
+        // 剛直立還沒收滿 3 筆、插拔後讀值還在跳時 cup_water_live_get 回傳 false，不送
+        if (tick % ATTITUDE_EVERY == 0 && have_e && (!have_motion || motion.pose == CUP_POSE_UPRIGHT)) {
+            float live;
+            if (cup_water_live_get(&live)) {
+                ble_cup_send_water_live(live);
+            }
+        }
 
         // App 剛連上／訂閱：1.5 秒後告訴它「活動中」
         if (ble_cup_subscribe_count() != sub_count) {
@@ -2050,6 +2063,7 @@ static void live_loop(void)
             if (idle_ms >= DOZE_IDLE_MS && !tool_cmd_active() && !ble_ota_active()) {
                 zero_learn_on_rest();          // 靜靜放著 30 秒：學姿態零點
                 doze_loop(idle_ms, &motion);   // 杯子被拿起才返回
+                cup_water_live_reset();        // 即時水位的暫存是休眠前的讀值，重新收
                 // 回到即時量測：重新開始計時，馬上補送一次姿態與水位
                 tick = 0;
                 last_sent_pose = CUP_POSE_UNKNOWN;
@@ -2070,7 +2084,7 @@ static void live_loop(void)
             }
             char f_time[16], f_e0[8] = "--", f_e1[8] = "--", f_level[12] = "--", f_touch[16] = "--", f_irq[12] = "--";
             char f_p[12] = "--", f_r[12] = "--", f_t[12] = "--", f_pose[16] = "--", f_move[12] = "--";
-            char f_bat[12] = "--", f_sleep[12] = "--";
+            char f_bat[12] = "--", f_sleep[12] = "--", f_live[12] = "--";
             if (sleep_left_ms >= 0) {
                 snprintf(f_sleep, sizeof(f_sleep), "%" PRId32 "s", (sleep_left_ms + 999) / 1000);
             }
@@ -2093,6 +2107,10 @@ static void live_loop(void)
             float pct;
             if (cup_water_get(&pct)) {
                 snprintf(f_level, sizeof(f_level), "%.0f%s", pct, cup_water_holding() ? "*" : "");
+            }
+            float live;
+            if (have_e && (!have_motion || motion.pose == CUP_POSE_UPRIGHT) && cup_water_live_get(&live)) {
+                snprintf(f_live, sizeof(f_live), "%.0f", live);
             }
             if (have_motion) {
                 snprintf(f_p, sizeof(f_p), "%+.1f", motion.pitch_deg);
@@ -2121,6 +2139,8 @@ static void live_loop(void)
             print_col(f_bat, W_BAT, true);
             print_col(ble_state_word(ble_cup_state()), W_BLE, true);
             print_col(f_sleep, W_SLEEP, true);
+            printf(" |");
+            print_col(f_live, W_LIVE, true);
             printf("\n");
             fflush(stdout);
             row++;

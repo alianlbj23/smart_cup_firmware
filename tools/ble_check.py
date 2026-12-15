@@ -1,9 +1,12 @@
-"""模擬 App 的 BLE 流程：掃描 → 連線 → 對時 → 讀電量 → 訂閱 → 收封包並 ACK（ATTITUDE 不 ACK）→ 統計。
+"""模擬 App 的 BLE 流程：掃描 → 連線 → 對時 → 讀電量 → 訂閱 → 收封包並 ACK（ATTITUDE、WATER_LIVE 不 ACK）→ 統計。
 
 Device Status（韌體 0.4.0 起 10 bytes）會印出杯子自己回報的 BLE 位址，並和掃描到的位址比對
 （Linux／Windows 掃描到的就是 BLE 位址；macOS 給的是 UUID，沒辦法比）。
 
 DRINK_EVENT（0x07）每一筆都印出來，並回 3-byte ACK [0x07, seq 低 8 bits, seq 高 3 bits]，韌體收到才從 flash 刪除。
+
+WATER（0x02，穩定水位，每秒一次）和 WATER_LIVE（0x08，即時水位，韌體 0.9.9 起，直立時每 200 ms 一次）
+只在數值變了才印一行（不會被每秒 5 筆洗版），方便對照：倒水時 0x08 馬上跟著變、0x02 等放穩才變。
 
   python tools/ble_check.py 10            # 收 10 秒
   python tools/ble_check.py 30 --no-ack   # 故意不回 0x07 的 ACK：測重送（2 秒逾時、最多重試 3 次）與下次連線補傳
@@ -19,6 +22,10 @@ ACK = "3c8b0004-efc1-4061-946c-e5916790df93"
 STATUS = "3c8b0005-efc1-4061-946c-e5916790df93"
 POSES = ["未知", "直立", "傾斜", "飲用中", "倒下"]
 MSG_DRINK_EVENT = 0x07
+MSG_WATER = 0x02
+MSG_ATTITUDE = 0x05
+MSG_WATER_LIVE = 0x08
+NO_ACK = (MSG_ATTITUDE, MSG_WATER_LIVE)   # App 不回 ACK 的即時資料
 
 ap = argparse.ArgumentParser(description="用電腦模擬 App 測試 SmartCup BLE")
 ap.add_argument("seconds", nargs="?", type=float, default=10, help="收幾秒（預設 10）")
@@ -64,11 +71,17 @@ def decode_drink_event(v: int, ts: int) -> str:
     return f"DRINK_EVENT seq {seq} {kind} {a:.1f}% → {b:.1f}%（{'、'.join(flags)}，{when}）"
 
 
+def water_pct(v: int) -> float:
+    """0x02 WATER、0x08 WATER_LIVE 的 value：bits 24..0 = 25-bit 分數"""
+    return (v & ((1 << 25) - 1)) / ((1 << 25) - 1) * 100
+
+
 def decode(b: bytes):
     t, v, ts = struct.unpack("<BII", b)
-    if t == 2:
-        fill = v & ((1 << 25) - 1)
-        return t, f"WATER {fill / ((1 << 25) - 1) * 100:.2f}% 刻度 {(v >> 25) & 0xF}", ts
+    if t == MSG_WATER:
+        return t, f"WATER {water_pct(v):.2f}% 刻度 {(v >> 25) & 0xF}", ts
+    if t == MSG_WATER_LIVE:
+        return t, f"WATER_LIVE 即時 {water_pct(v):.2f}% 刻度 {(v >> 25) & 0xF}", ts
     if t == 3:
         return t, f"RAW {v}", ts
     if t == 4:
@@ -103,6 +116,7 @@ async def main():
         last = {}
         first_ts = []
         drink_seen = {}
+        water_last = {}   # 0x02、0x08 上次印出的 value（數值變了才印）
 
         t_start = time.time()
 
@@ -110,6 +124,11 @@ async def main():
             t, text, ts = decode(bytes(data))
             if t in (6, MSG_DRINK_EVENT):   # 狀態改變、喝水事件很重要，每一筆都印出來
                 print(f"  {time.time() - t_start:5.1f}s  {text}", flush=True)
+            elif t in (MSG_WATER, MSG_WATER_LIVE):   # 水位：數值變了才印
+                v = struct.unpack_from("<I", data, 1)[0]
+                if water_last.get(t) != v:
+                    water_last[t] = v
+                    print(f"  {time.time() - t_start:5.1f}s  {text}", flush=True)
             counts[t] += 1
             last[t] = text
             if not first_ts and t != MSG_DRINK_EVENT:   # 0x07 的時間戳是事件開始時間，不拿來比對時
@@ -125,13 +144,17 @@ async def main():
                     drink_seen[seq] = seen + 1
                     print(f"          已回 ACK [0x07, 0x{seq & 0xFF:02x}, 0x{(seq >> 8) & 0x07:02x}]"
                           + ("（重複收到，可能是 ACK 晚到）" if seen else ""), flush=True)
-            elif t != 5:
+            elif t not in NO_ACK:
                 await c.write_gatt_char(ACK, b"\x01", response=True)
 
         await c.start_notify(DATA, on_data)
         await asyncio.sleep(SECONDS)
         await c.stop_notify(DATA)
         print(f"{SECONDS:.0f} 秒內收到：", {f"0x{k:02x}": v for k, v in sorted(counts.items())})
+        if counts[MSG_WATER_LIVE]:
+            print(f"  WATER_LIVE（0x08）平均每秒 {counts[MSG_WATER_LIVE] / SECONDS:.1f} 筆（直立時約 5 筆）")
+        else:
+            print("  沒收到 WATER_LIVE（0x08）：韌體 0.9.9 以前、杯子不是直立，或在休眠中")
         for k in sorted(last):
             print("  最後一筆", last[k])
         if first_ts:

@@ -52,6 +52,12 @@
 // 空杯附近的死區：換算出來 < 3% 一律當 0%。玻璃杯每次放進杯套的位置不一樣，空杯讀值會差好幾個單位，
 // 放穩後量到 1～2% 的「假水位」
 #define WATER_EMPTY_DEADBAND_PCT 3.0f
+// 即時水位（0.9.9，BLE 0x08，只給 App 顯示）：最近幾筆直立時的電極0 平均。
+// 3 筆 = 300 ms：雜訊 ±1 平均掉一點，倒水時 App 的水位慢不到半秒
+#define WATER_LIVE_N            3
+// 即時水位的遲滯：新的平均和上次輸出差 ≥ 這個（讀值單位）才換，否則照送上次的值，杯子放著時不會 48%～50% 來回跳。
+// 和 WATER_STABLE_RANGE 一樣 3（26 µA 時約 1.8%）。穩定的水位每次更新都把輸出對齊過去；剛回到直立的第一個平均直接採用
+#define WATER_LIVE_DEADBAND     3
 
 // 喝水／加水事件：拿起來喝／加水（和 App 的 drink_detector.dart 一致）
 #ifndef EVT_SETTLE_MS
@@ -679,6 +685,8 @@ static void plug_tilted(void)
     s_pend = false;
 }
 
+static void live_snap(float e0);
+
 // 一組讀值夠穩定（最大 − 最小 ≤ WATER_STABLE_RANGE 或 force）就把平均存成目前的水位，否則保持舊值
 static bool water_take(const uint16_t *v, int n, bool force)
 {
@@ -712,6 +720,11 @@ static bool water_take(const uint16_t *v, int n, bool force)
     s_water_e0 = cup_water_correct(raw);
     s_have_water = true;
     s_holding = false;
+    if (!force) {
+        // 真的穩定了：即時水位對齊過去，放著時 0x08 和 0x02 是同一個數字。
+        // 一直不穩定、放棄等待的更新（force）不對齊：那是倒水中的 1 秒平均，會把即時水位往回拉
+        live_snap(s_water_e0);
+    }
     return true;
 }
 
@@ -779,6 +792,65 @@ bool cup_water_get(float *pct)
 bool cup_water_holding(void)
 {
     return s_holding;
+}
+
+/* ---- 即時水位（0.9.9）：說明見 cup_state.h。自己的暫存，不碰上面的 s_buf、s_holding、s_unstable_n ---- */
+static uint16_t s_live[WATER_LIVE_N];
+static int s_live_n, s_live_pos;
+static bool s_live_fresh = true;    // 暫存剛清掉（剛回到直立）：下一個收滿的平均直接採用，不看遲滯
+static bool s_live_have_out;
+static float s_live_out;            // 上次輸出的讀值（已經 cup_water_correct 過，和 s_water_e0 同單位）
+
+void cup_water_live_reset(void)
+{
+    s_live_n = 0;
+    s_live_pos = 0;
+    s_live_fresh = true;
+}
+
+// 穩定的水位更新了（water_take）：輸出直接用穩定的讀值
+static void live_snap(float e0)
+{
+    s_live_out = e0;
+    s_live_have_out = true;
+}
+
+void cup_water_live_add_sample(uint16_t e0, bool upright)
+{
+    // 不是直立、剛插拔（上面的水位也還在丟讀值，s_settle_n 由 cup_water_add_sample 遞減）→ 重新收
+    if (!upright || s_settle_n > 0) {
+        cup_water_live_reset();
+        return;
+    }
+    s_live[s_live_pos] = e0;
+    s_live_pos = (s_live_pos + 1) % WATER_LIVE_N;
+    if (s_live_n < WATER_LIVE_N) {
+        s_live_n++;
+    }
+    if (s_live_n < WATER_LIVE_N) {
+        return;
+    }
+    uint32_t sum = 0;
+    for (int i = 0; i < s_live_n; i++) {
+        sum += s_live[i];
+    }
+    // 和穩定的水位同一個單位（water_take 存的是 cup_water_correct(平均)）
+    float avg = cup_water_correct((float)sum / (float)s_live_n);
+    if (s_live_fresh || !s_live_have_out || fabsf(avg - s_live_out) >= (float)WATER_LIVE_DEADBAND) {
+        s_live_out = avg;
+        s_live_have_out = true;
+        s_live_fresh = false;
+    }
+}
+
+bool cup_water_live_get(float *pct)
+{
+    if (s_settle_n > 0 || s_live_n < WATER_LIVE_N || !s_live_have_out) {
+        return false;
+    }
+    // 和穩定的水位同一條換算（cup_water_get 也是 cup_water_e0_to_pct）
+    *pct = cup_water_e0_to_pct(s_live_out);
+    return true;
 }
 
 /* ========================================================================== */

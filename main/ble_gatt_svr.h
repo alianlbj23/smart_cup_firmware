@@ -33,6 +33,14 @@
  *                 timestamp   = 事件開始時間（Unix 秒）
  *                 App 收到後要寫 3-byte ACK，韌體才把它從 flash 刪除；沒收到 ACK 會重送（同一筆可能收到不只一次，
  *                 App 要回 ACK 並自己去重）。連線中即時送，斷線時存著，重新訂閱 1.5 秒後依序補傳，一次只在途一筆
+ *   0x08 WATER_LIVE（韌體 0.9.9 起）即時水位，只給 App 的水位畫面顯示（不拿來記錄、不算喝水，App 不回 ACK、不寫 log）。
+ *                 value 格式和 0x02 WATER 完全一樣（同一個編碼函式）。
+ *                 0x02 要等杯子靜止、讀值穩定才更新（喝水事件、紀錄用），倒水、水面在晃時一直送舊值；
+ *                 0x08 只要直立（移動中也送）就每 200 ms 送一次：最近 3 筆電極0 平均，換算和 0x02 相同。
+ *                 靜置時數值不抖：變化 ≥ 約 1.8%（讀值 3）才更新，0x02 每次穩定更新時 0x08 對齊成同一個值；
+ *                 剛放回直立的第一個值直接採用（放下後馬上反映喝掉的量）
+ *                 不送：傾斜／飲用中／倒下／姿態未知、這一輪電極沒讀到、休眠中、插拔線後讀值還在跳的約 1 秒、
+ *                 剛直立還沒收滿 3 筆。沒有 IMU 時當成一直直立（和 0x02 一樣）
  *
  * 藍牙更新韌體（0.7.0 起）：另一個 Service 3c8b0010-…（Control 0011、Data 0012），格式見 ota_proto.h，
  * 電腦端 tools/ble_ota.py。和 App 的資料協定無關，App 不用改。
@@ -51,7 +59,7 @@
 
 #define CUP_FW_MAJOR 0
 #define CUP_FW_MINOR 9
-#define CUP_FW_PATCH 8
+#define CUP_FW_PATCH 9
 
 // App 訂閱 Data Notify 後等多久才補送目前狀態與未確認的事件（太早送，App 可能還沒準備好接收而漏掉）
 #define SUBSCRIBE_RESEND_MS 1500
@@ -71,6 +79,7 @@ const char *ble_cup_name(void);   // 廣播名稱，sync 之前是空字串
 
 // 送出 Data Notify（沒有訂閱時直接略過）
 void ble_cup_send_water(float pct);
+void ble_cup_send_water_live(float pct);   // 0x08 WATER_LIVE（0.9.9）：value 和 0x02 同格式
 void ble_cup_send_raw(uint16_t count);
 void ble_cup_send_pose(float tilt_deg, uint8_t pose, bool moving);
 void ble_cup_send_attitude(float pitch_deg, float roll_deg);
